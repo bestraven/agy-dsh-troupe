@@ -1,0 +1,18 @@
+{
+  "name": "agy-dsh-troupe",
+  "displayName": "AGY-DSH Troupe",
+  "version": "0.1.0",
+  "description": "Antigravity-native multi-model engineering troupe: Antigravity Lead + isolated dsh ACP side-pane workbench + read-only review gates.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "bestraven",
+    "url": "https://github.com/bestraven"
+  },
+  "homepage": "https://github.com/bestraven/agy-dsh-troupe",
+  "repository": "https://github.com/bestraven/agy-dsh-troupe",
+  "suggestedPrompts": [
+    "用 /agy-dsh-troupe 规划并开发一个全栈垂直切片功能",
+    "打开 DSH ACP 侧边栏工作台查看当前任务进度",
+    "初始化当前仓库的 docs/agents/agy-dsh-troupe.json 流水线配置"
+  ]
+}

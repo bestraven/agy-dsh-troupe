@@ -1,0 +1,996 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+import { z } from "zod";
+import { escapeHtml, renderMarkdown } from "./markdown.js";
+
+const app = new App({ name: "DSH ACP 协同", version: "0.1.0" }, {});
+
+const EFFORT_LABELS = {
+  "": "默认",
+  off: "关",
+  low: "低",
+  medium: "中",
+  high: "高",
+  max: "极高",
+};
+
+function formatTokens(n) {
+  if (typeof n !== "number" || Number.isNaN(n)) return "—";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(n);
+}
+
+let state = {
+  defaults: {
+    cwd: "",
+    role: "be",
+    model: "",
+    effort: "max",
+    autoApprove: true,
+  },
+  roleDefaults: {},
+  catalog: { configOptions: [] },
+  selectedTaskId: null,
+  tasks: [],
+  activeTask: null,
+};
+
+let hostCaps = {};
+let pollTimer = null;
+let composingNew = false;
+let availableSkills = [];
+let selectedSkills = []; // [{ name, path }]
+let reviewDraftTaskId = null;
+let reviewDraftText = "";
+
+async function openFileInPane(filePath) {
+  if (!filePath) return;
+  const uri = filePath.startsWith("file://") ? filePath : `file://${filePath}`;
+  try {
+    await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri },
+      },
+      z.object({ isError: z.boolean().optional() }).passthrough(),
+    );
+  } catch {
+    // ignore if unsupported on current surface
+  }
+}
+
+const $ = (id) => document.getElementById(id);
+
+function getConfigOption(id) {
+  return (state.catalog?.configOptions || []).find((o) => o.id === id) || null;
+}
+
+function renderEffortSelect() {
+  const sel = $("effortSelect");
+  const opt = getConfigOption("reasoning_effort");
+  const options = opt?.options?.length
+    ? opt.options
+    : [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+        { value: "max", name: "Max" },
+      ];
+  let current = state.defaults?.effort ?? opt?.currentValue ?? "high";
+  const validValues = new Set(options.map((o) => o.value));
+  if (!validValues.has(current)) {
+    current = options[options.length - 1]?.value ?? "";
+  }
+
+  sel.innerHTML = "";
+  for (const o of options) {
+    const el = document.createElement("option");
+    el.value = o.value;
+    el.textContent = EFFORT_LABELS[o.value] || o.name || o.value;
+    if (o.value === current) el.selected = true;
+    sel.appendChild(el);
+  }
+}
+
+function formatElapsed(task) {
+  if (!task) return "";
+  if (task.durationMs) return `${Math.round(task.durationMs / 1000)}s`;
+  if (task.createdAt) {
+    const sec = Math.max(0, Math.round((Date.now() - Date.parse(task.createdAt)) / 1000));
+    return `${sec}s`;
+  }
+  return "";
+}
+
+function renderWorkerPills() {
+  const container = $("workerPills");
+  const tasks = state.tasks || [];
+  if (!tasks.length) {
+    container.innerHTML = `<span class="worker-pill active"><span class="dot"></span><span class="pill-label">${escapeHtml(state.defaults?.role || "be")}</span></span>`;
+    return;
+  }
+
+  container.innerHTML = tasks
+    .map((t) => {
+      const isActive = !composingNew && t.id === state.selectedTaskId;
+      const label = t.role && t.role !== "custom" ? `${t.role} · ${t.title}` : t.title;
+      return `
+        <div class="worker-pill ${isActive ? "active" : ""}" data-task-id="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">
+          <span class="dot dot-${escapeHtml(t.status)}"></span>
+          <span class="pill-label">${escapeHtml(label)}</span>
+          <button type="button" class="pill-close" data-close-task="${escapeHtml(t.id)}" title="关闭会话">×</button>
+        </div>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll(".worker-pill[data-task-id]").forEach((el) => {
+    el.onclick = async () => {
+      const id = el.getAttribute("data-task-id");
+      if (!id) return;
+      composingNew = false;
+      state.selectedTaskId = id;
+      render();
+      try {
+        const res = await app.callServerTool({
+          name: "app_get_state",
+          arguments: { selectedTaskId: id },
+        });
+        if (res?.structuredContent) applyState(res.structuredContent);
+      } catch {
+        // ignore
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-close-task]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute("data-close-task");
+      if (!id) return;
+      try {
+        const res = await app.callServerTool({
+          name: "app_close_task",
+          arguments: { taskId: id },
+        });
+        if (res?.structuredContent) applyState(res.structuredContent);
+      } catch {
+        // ignore
+      }
+    };
+  });
+}
+
+function renderStream() {
+  const stream = $("stream");
+  const openKeys = new Set(
+    Array.from(stream.querySelectorAll("details[open][data-key]")).map((el) =>
+      el.getAttribute("data-key"),
+    ),
+  );
+  const wasNearBottom =
+    stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
+
+  const t = composingNew ? null : state.activeTask;
+  if (!t) {
+    stream.innerHTML = `
+      <div class="empty-state">
+        在下方输入指令并选择模型与思考强度，即可通过 <b>dsh acp</b> 启动协同任务；或由主对话中的 Antigravity 直接派发任务。
+      </div>
+    `;
+    return;
+  }
+
+  if (
+    document.activeElement?.id === "reviewDraftInput" &&
+    t.status !== "running" &&
+    reviewDraftTaskId === t.id
+  ) {
+    return;
+  }
+
+  const canMsg = Boolean(hostCaps?.message);
+  const canCtx = Boolean(hostCaps?.updateModelContext);
+  const elapsed = formatElapsed(t);
+
+  const timeline = Array.isArray(t.timeline) && t.timeline.length
+    ? t.timeline
+    : [
+        ...(t.thought ? [{ type: "thought", text: t.thought }] : []),
+        ...(t.toolCalls || []).map((tc) => ({ type: "tool", toolCallId: tc.toolCallId })),
+      ];
+
+  const timelineHtml = timeline
+    .map((item, idx) => {
+      if (item.type === "thought") {
+        const preview = (item.text || "").trim().split("\n").slice(-1)[0].slice(0, 100);
+        return `
+          <details class="thought-details" data-key="thought-${idx}">
+            <summary>
+              <span>✧</span>
+              <span class="step-text">${escapeHtml(preview || "思考过程")}</span>
+              <span style="opacity:0.5">›</span>
+            </summary>
+            <div class="md-body md-thought">${renderMarkdown(item.text || "")}</div>
+          </details>
+        `;
+      }
+      const tc = (t.toolCalls || []).find((x) => x.toolCallId === item.toolCallId);
+      if (!tc) return "";
+      const mark = tc.status === "completed" ? "✓" : tc.status === "cancelled" ? "✕" : "⋯";
+      const rawOut =
+        tc.rawOutput !== undefined
+          ? typeof tc.rawOutput === "string"
+            ? tc.rawOutput
+            : JSON.stringify(tc.rawOutput, null, 2)
+          : "";
+      const detailText = [
+        `状态: ${tc.status}${tc.kind ? ` · 类型: ${tc.kind}` : ""}`,
+        tc.filePath ? `文件: ${tc.filePath}` : "",
+        rawOut ? `\n${rawOut.slice(0, 2000)}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      if (tc.filePath) {
+        const fname = tc.filePath.split("/").pop() || tc.filePath;
+        return `
+          <details class="step-details" data-key="tc-${escapeHtml(tc.toolCallId)}">
+            <summary class="step-row">
+              <span>${mark}</span>
+              <span>${escapeHtml(tc.action || "编辑")}</span>
+              <button type="button" class="file-pill" data-open-file="${escapeHtml(tc.filePath)}">▤ ${escapeHtml(fname)}</button>
+              <span class="diff-stat">
+                ${tc.added ? `<span class="diff-add">+${tc.added}</span>` : ""}
+                ${tc.removed ? `<span class="diff-del">-${tc.removed}</span>` : ""}
+              </span>
+              <span style="opacity:0.5">›</span>
+            </summary>
+            <div class="step-detail-body">${escapeHtml(detailText)}</div>
+          </details>
+        `;
+      }
+      return `
+        <details class="step-details" data-key="tc-${escapeHtml(tc.toolCallId)}">
+          <summary class="step-row" title="${escapeHtml(tc.title)} (${escapeHtml(tc.status)})">
+            <span>${mark}</span>
+            <span class="step-text">调用 ${escapeHtml(tc.title)}</span>
+            <span style="opacity:0.5">›</span>
+          </summary>
+          <div class="step-detail-body">${escapeHtml(detailText)}</div>
+        </details>
+      `;
+    })
+    .join("");
+
+  const filesHtml =
+    Array.isArray(t.files) && t.files.length
+      ? `<div class="files-section">
+           <div class="files-label">本条消息生成/修改的文件</div>
+           <div class="files-row">
+             ${t.files
+               .map(
+                 (f) =>
+                   `<button type="button" class="file-pill" data-open-file="${escapeHtml(f.path)}">▤ ${escapeHtml(f.name)}</button>`,
+               )
+               .join("")}
+           </div>
+         </div>`
+      : "";
+
+  const permHtml = (t.pendingPermissions || [])
+    .map(
+      (p) => `
+      <div class="perm-card">
+        <div><b>✋ 需要确认权限：</b>${escapeHtml(p.title)}</div>
+        <div class="perm-actions">
+          ${(p.options || [])
+            .map(
+              (o) =>
+                `<button type="button" class="chip-btn" data-perm-id="${escapeHtml(p.id)}" data-opt-id="${escapeHtml(o.optionId)}">${escapeHtml(o.name || o.kind)}</button>`,
+            )
+            .join("")}
+          <button type="button" class="chip-btn" data-perm-id="${escapeHtml(p.id)}" data-opt-id="">拒绝</button>
+        </div>
+      </div>
+    `,
+    )
+    .join("");
+
+  const workLabel =
+    t.status === "running"
+      ? "正在工作..."
+      : t.status === "completed"
+        ? "已完成"
+        : t.status === "cancelled"
+          ? "已取消"
+          : "执行失败";
+
+  stream.innerHTML = `
+    <div class="origin-line">
+      <span>↦ 由任务「${escapeHtml(t.title)}」发送</span>
+    </div>
+
+    <details class="lead-card" data-key="lead-msg">
+      <summary>
+        <span>▤ 来自 Lead / 用户的指令</span>
+        <span style="opacity:0.6">›</span>
+      </summary>
+      <div class="lead-card-body md-body md-compact">${renderMarkdown(t.prompt)}</div>
+    </details>
+
+    <div class="work-section">
+      <div class="work-header">
+        <div class="work-header-left">
+          <span class="dot dot-${escapeHtml(t.status)}"></span>
+          <span>${escapeHtml(workLabel)}</span>
+        </div>
+        <span>${escapeHtml(elapsed)} ›</span>
+      </div>
+
+      ${timelineHtml}
+      ${permHtml}
+      ${t.error ? `<div class="err-banner">${escapeHtml(t.error)}</div>` : ""}
+
+      ${
+        t.output
+          ? `<div class="output-block md-body">${renderMarkdown(t.output)}</div>`
+          : t.status === "running"
+            ? ""
+            : `<div class="output-block" style="opacity:0.5">(无文本输出)</div>`
+      }
+
+      ${filesHtml}
+    </div>
+
+    ${
+      t.status !== "running" && (canMsg || canCtx)
+        ? `<div class="collab-bar">
+             ${canMsg ? `<button type="button" id="sendReviewBtn" class="chip-btn">回传 Antigravity 审查</button>` : ""}
+             ${canCtx ? `<button type="button" id="attachCtxBtn" class="chip-btn">附加到下条消息</button>` : ""}
+           </div>`
+        : ""
+    }
+    ${
+      t.status !== "running" && canMsg && reviewDraftTaskId === t.id
+        ? `<div class="review-draft-box">
+             <div class="review-draft-label">预览并可修改回传提示词（确认后发送至当前主对话）：</div>
+             <textarea id="reviewDraftInput" class="review-draft-textarea" rows="3"></textarea>
+             <div class="review-draft-actions">
+               <button type="button" id="sendReviewConfirmBtn" class="chip-btn primary">确认发送</button>
+               <button type="button" id="copyReviewDraftBtn" class="chip-btn">复制提示词</button>
+               <button type="button" id="cancelReviewDraftBtn" class="chip-btn">取消</button>
+             </div>
+           </div>`
+        : ""
+    }
+  `;
+
+  for (const key of openKeys) {
+    const el = stream.querySelector(`details[data-key="${key}"]`);
+    if (el) el.open = true;
+  }
+  if (wasNearBottom && t.status === "running") {
+    stream.scrollTop = stream.scrollHeight;
+  }
+
+  stream.querySelectorAll("[data-open-file]").forEach((el) => {
+    el.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openFileInPane(el.getAttribute("data-open-file"));
+    };
+  });
+
+  stream.querySelectorAll("[data-copy-code]").forEach((btn) => {
+    btn.onclick = async () => {
+      const code = btn.closest(".md-code-block")?.querySelector("pre code")?.textContent || "";
+      try {
+        await navigator.clipboard.writeText(code);
+        btn.textContent = "已复制 ✓";
+        setTimeout(() => {
+          btn.textContent = "复制";
+        }, 1500);
+      } catch {
+        // ignore clipboard denial
+      }
+    };
+  });
+
+  if (hostCaps?.openLinks) {
+    stream.querySelectorAll(".md-body a[href]").forEach((a) => {
+      a.onclick = (e) => {
+        const href = a.getAttribute("href");
+        if (href && /^https?:/i.test(href)) {
+          e.preventDefault();
+          app.openLink({ url: href });
+        }
+      };
+    });
+  }
+
+  stream.querySelectorAll("[data-perm-id]").forEach((el) => {
+    el.onclick = async () => {
+      const permId = el.getAttribute("data-perm-id");
+      const optId = el.getAttribute("data-opt-id") || null;
+      const res = await app.callServerTool({
+        name: "app_resolve_permission",
+        arguments: { permId, optionId: optId },
+      });
+      if (res?.structuredContent) applyState(res.structuredContent);
+    };
+  });
+
+  const sendReviewBtn = $("sendReviewBtn");
+  if (sendReviewBtn) {
+    sendReviewBtn.onclick = () => {
+      if (reviewDraftTaskId === t.id) {
+        reviewDraftTaskId = null;
+        renderStream();
+        return;
+      }
+      reviewDraftTaskId = t.id;
+      reviewDraftText = `dsh acp 任务 ${t.id}（role=${t.role}, effort=${t.effort}, status=${t.status}）已结束，请调用 get_dsh_task 获取完整输出并进行审查/下一步协作。`;
+      renderStream();
+      const input = $("reviewDraftInput");
+      if (input) {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    };
+  }
+
+  const reviewDraftInput = $("reviewDraftInput");
+  if (reviewDraftInput) {
+    reviewDraftInput.value = reviewDraftText;
+    reviewDraftInput.oninput = (e) => {
+      reviewDraftText = e.target.value;
+    };
+  }
+
+  const sendReviewConfirmBtn = $("sendReviewConfirmBtn");
+  if (sendReviewConfirmBtn) {
+    sendReviewConfirmBtn.onclick = async () => {
+      const text = (reviewDraftText || "").trim();
+      if (!text) return;
+      sendReviewConfirmBtn.disabled = true;
+      try {
+        await app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text }],
+        });
+        reviewDraftTaskId = null;
+        reviewDraftText = "";
+        renderStream();
+      } finally {
+        if ($("sendReviewConfirmBtn")) $("sendReviewConfirmBtn").disabled = false;
+      }
+    };
+  }
+
+  const copyReviewDraftBtn = $("copyReviewDraftBtn");
+  if (copyReviewDraftBtn) {
+    copyReviewDraftBtn.onclick = async () => {
+      const text = (reviewDraftText || "").trim();
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        copyReviewDraftBtn.textContent = "已复制 ✓";
+        setTimeout(() => {
+          if ($("copyReviewDraftBtn")) $("copyReviewDraftBtn").textContent = "复制提示词";
+        }, 1500);
+      } catch {
+        // ignore clipboard denial
+      }
+    };
+  }
+
+  const cancelReviewDraftBtn = $("cancelReviewDraftBtn");
+  if (cancelReviewDraftBtn) {
+    cancelReviewDraftBtn.onclick = () => {
+      reviewDraftTaskId = null;
+      renderStream();
+    };
+  }
+
+  const attachCtxBtn = $("attachCtxBtn");
+  if (attachCtxBtn) {
+    attachCtxBtn.onclick = async () => {
+      const snippet = (t.output || t.error || "").slice(-3000);
+      await app.updateModelContext({
+        content: [
+          {
+            type: "text",
+            text: `[DSH ACP Task ${t.id}] role=${t.role}, model=${t.model}, effort=${t.effort}, status=${t.status}\n\n${snippet}`,
+          },
+        ],
+      });
+      attachCtxBtn.textContent = "已附加 ✓";
+      setTimeout(() => {
+        if ($("attachCtxBtn")) $("attachCtxBtn").textContent = "附加到下条消息";
+      }, 1500);
+    };
+  }
+}
+
+function renderModelSelect() {
+  const sel = $("modelSelect");
+  const modelOpt = getConfigOption("model");
+  const current = state.defaults?.model || modelOpt?.currentValue || "";
+  sel.innerHTML = "";
+
+  if (!modelOpt?.options?.length) {
+    const opt = document.createElement("option");
+    opt.value = current;
+    opt.textContent = current || "DeepSeek";
+    sel.appendChild(opt);
+    return;
+  }
+
+  for (const item of modelOpt.options) {
+    if (Array.isArray(item.options)) {
+      const grp = document.createElement("optgroup");
+      grp.label = item.name || item.group || "Models";
+      for (const sub of item.options) {
+        const opt = document.createElement("option");
+        opt.value = sub.value;
+        opt.textContent = sub.name || sub.value;
+        if (sub.value === current) opt.selected = true;
+        grp.appendChild(opt);
+      }
+      sel.appendChild(grp);
+    } else {
+      const opt = document.createElement("option");
+      opt.value = item.value;
+      opt.textContent = item.name || item.value;
+      if (item.value === current) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+}
+
+function renderComposer() {
+  const t = composingNew ? null : state.activeTask;
+  const isRunning = t?.status === "running";
+
+  const strip = $("statusStrip");
+  if (isRunning) {
+    strip.innerHTML = `
+      <span class="status-running">✦ 运行中...</span>
+      <span>${escapeHtml(formatElapsed(t))}</span>
+    `;
+  } else if (t) {
+    strip.innerHTML = `
+      <span>${escapeHtml(t.id)} · ${escapeHtml(t.status)}</span>
+      <span>${escapeHtml(formatElapsed(t))}</span>
+    `;
+  } else {
+    strip.innerHTML = "";
+  }
+
+  const HAND_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>`;
+  const UNLOCK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>`;
+  const autoApprove = state.defaults?.autoApprove !== false;
+  $("roleTag").textContent = state.defaults?.role || "be";
+  $("roleSelect").value = state.defaults?.role || "be";
+  $("cwdInput").value = state.defaults?.cwd || "";
+  $("permToggleBtn").className = `perm-toggle ${autoApprove ? "" : "manual"}`;
+  $("permToggleBtn").innerHTML = autoApprove ? UNLOCK_ICON : HAND_ICON;
+  $("permToggleBtn").title = autoApprove ? "权限：完全访问（自动允许）" : "权限：默认权限（手动确认）";
+  $("permCheckAuto").textContent = autoApprove ? "✓" : "";
+  $("permCheckManual").textContent = autoApprove ? "" : "✓";
+
+  const skillsBar = $("selectedSkillsBar");
+  if (selectedSkills.length) {
+    skillsBar.style.display = "flex";
+    skillsBar.innerHTML = selectedSkills
+      .map(
+        (s) =>
+          `<span class="skill-tag">/${escapeHtml(s.name)} <button type="button" data-rm-skill="${escapeHtml(s.name)}">×</button></span>`,
+      )
+      .join("");
+    skillsBar.querySelectorAll("[data-rm-skill]").forEach((el) => {
+      el.onclick = () => {
+        const name = el.getAttribute("data-rm-skill");
+        selectedSkills = selectedSkills.filter((x) => x.name !== name);
+        renderComposer();
+      };
+    });
+  } else {
+    skillsBar.style.display = "none";
+    skillsBar.innerHTML = "";
+  }
+  $("footerCwd").textContent = (t?.cwd || state.defaults?.cwd || "").split("/").slice(-2).join("/") || "~";
+
+  const used = t?.usage?.used;
+  const size = t?.usage?.size;
+  const pct =
+    typeof used === "number" && typeof size === "number" && size > 0
+      ? Math.min(100, Math.max(0, (used / size) * 100))
+      : 0;
+  const r = 5.5;
+  const c = 2 * Math.PI * r;
+  const dash = ((pct / 100) * c).toFixed(2);
+  const ctxText =
+    typeof used === "number" && typeof size === "number"
+      ? `${formatTokens(used)} / ${formatTokens(size)} (${pct < 1 && pct > 0 ? pct.toFixed(1) : Math.round(pct)}%)`
+      : "上下文 —";
+  $("footerContext").innerHTML = `
+    <span>${escapeHtml(ctxText)}</span>
+    <svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">
+      <circle class="ctx-ring-bg" cx="8" cy="8" r="${r}"></circle>
+      <circle class="ctx-ring-fg" cx="8" cy="8" r="${r}" stroke-dasharray="${dash} ${c.toFixed(2)}"></circle>
+    </svg>
+  `;
+
+  const btn = $("sendOrStopBtn");
+  if (isRunning) {
+    btn.className = "send-btn stop";
+    btn.textContent = "■";
+    btn.title = "停止任务";
+  } else {
+    btn.className = "send-btn";
+    btn.textContent = "↑";
+    btn.title = t?.sessionId ? "继续当前会话" : "发送任务";
+  }
+
+  $("promptInput").placeholder =
+    !composingNew && t?.sessionId
+      ? "继续聊一聊... (复用当前 dsh 会话)"
+      : "下发新任务给 dsh acp... (Enter 发送)";
+}
+
+function render() {
+  renderWorkerPills();
+  renderStream();
+  renderModelSelect();
+  renderEffortSelect();
+  renderComposer();
+}
+
+let pollIntervalMs = 0;
+function syncPolling() {
+  const hasRunning = (state.tasks || []).some((t) => t.status === "running");
+  const targetMs = hasRunning ? 1000 : 2500;
+  if (pollTimer && pollIntervalMs === targetMs) return;
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  pollIntervalMs = targetMs;
+  pollTimer = setInterval(async () => {
+    try {
+      const res = await app.callServerTool({
+        name: "app_get_state",
+        arguments: {},
+      });
+      if (res?.structuredContent) {
+        const prevSelected = state.selectedTaskId;
+        const nextSelected = res.structuredContent.selectedTaskId;
+        if (nextSelected && nextSelected !== prevSelected) {
+          composingNew = false;
+        }
+        applyState(res.structuredContent);
+      }
+    } catch {
+      // ignore transient poll errors
+    }
+  }, targetMs);
+}
+
+function applyState(next) {
+  if (!next) return;
+  state = { ...state, ...next };
+  render();
+  syncPolling();
+}
+
+async function updateDefaults(patch) {
+  state.defaults = { ...state.defaults, ...patch };
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_set_defaults",
+      arguments: patch,
+    });
+    if (res?.structuredContent) applyState(res.structuredContent);
+  } catch {
+    // ignore
+  }
+}
+
+async function submitPrompt() {
+  const t = composingNew ? null : state.activeTask;
+  if (t?.status === "running") {
+    const res = await app.callServerTool({
+      name: "cancel_dsh_task",
+      arguments: { taskId: t.id },
+    });
+    if (res?.structuredContent) applyState(res.structuredContent);
+    return;
+  }
+
+  const input = $("promptInput");
+  const rawPrompt = input.value.trim();
+  if (!rawPrompt) return;
+  input.value = "";
+  input.style.height = "auto";
+
+  const skillPrefix = selectedSkills.length
+    ? `[请先阅读并遵循以下 Skill]\n${selectedSkills.map((s) => `- /${s.name}: ${s.path}`).join("\n")}\n\n`
+    : "";
+  const prompt = `${skillPrefix}${rawPrompt}`;
+  selectedSkills = [];
+
+  const reuseSessionId = !composingNew && t?.sessionId ? t.id : undefined;
+  composingNew = false;
+
+  const res = await app.callServerTool({
+    name: "app_dispatch_task",
+    arguments: {
+      prompt,
+      cwd: $("cwdInput").value.trim() || undefined,
+      role: $("roleSelect").value,
+      model: $("modelSelect").value,
+      effort: state.defaults?.effort,
+      sessionTaskId: reuseSessionId,
+      autoApprove: state.defaults?.autoApprove !== false,
+    },
+  });
+  if (res?.structuredContent) applyState(res.structuredContent);
+}
+
+function bindEvents() {
+  $("newWorkerBtn").onclick = () => {
+    composingNew = true;
+    render();
+    $("promptInput").focus();
+  };
+
+async function loadSkillsList(filter = "") {
+  if (!availableSkills.length) {
+    try {
+      const res = await app.callServerTool({
+        name: "app_list_skills",
+        arguments: { cwd: $("cwdInput").value.trim() || undefined },
+      });
+      availableSkills = res?.structuredContent?.skills || [];
+    } catch {
+      availableSkills = [];
+    }
+  }
+  const q = filter.trim().toLowerCase();
+  const filtered = q
+    ? availableSkills.filter((s) => s.name.toLowerCase().includes(q))
+    : availableSkills;
+
+  const listEl = $("skillMenuList");
+  if (!filtered.length) {
+    listEl.innerHTML = `<div style="padding:6px 8px;font-size:12px;opacity:0.6">无匹配 Skill</div>`;
+    return;
+  }
+  listEl.innerHTML = filtered
+    .slice(0, 40)
+    .map(
+      (s) =>
+        `<button type="button" class="skill-option" data-pick-skill="${escapeHtml(s.name)}"><span>/${escapeHtml(s.name)}</span><span style="opacity:0.55;font-size:11px">${escapeHtml(s.source)}</span></button>`,
+    )
+    .join("");
+
+  listEl.querySelectorAll("[data-pick-skill]").forEach((el) => {
+    el.onclick = () => {
+      const name = el.getAttribute("data-pick-skill");
+      const found = availableSkills.find((s) => s.name === name);
+      if (found && !selectedSkills.some((x) => x.name === name)) {
+        selectedSkills.push(found);
+        renderComposer();
+      }
+      $("skillMenu").classList.remove("open");
+      if ($("promptInput").value.startsWith("/")) {
+        $("promptInput").value = "";
+      }
+      $("promptInput").focus();
+    };
+  });
+}
+
+  $("skillBtn").onclick = async () => {
+    const menu = $("skillMenu");
+    const willOpen = !menu.classList.contains("open");
+    $("settingsPopover").classList.remove("open");
+    menu.classList.toggle("open");
+    if (willOpen) {
+      $("skillSearchInput").value = "";
+      await loadSkillsList("");
+      $("skillSearchInput").focus();
+    }
+  };
+
+  $("skillSearchInput").addEventListener("input", (e) => {
+    loadSkillsList(e.target.value);
+  });
+
+  $("settingsToggleBtn").onclick = async () => {
+    $("skillMenu").classList.remove("open");
+    const pop = $("settingsPopover");
+    const willOpen = !pop.classList.contains("open");
+    pop.classList.toggle("open");
+    if (willOpen) {
+      await loadSkillsList("");
+      const sel = $("skillSelect");
+      sel.innerHTML = `<option value="">+ 选择要挂载的 Skill...</option>`;
+      for (const s of availableSkills) {
+        const opt = document.createElement("option");
+        opt.value = s.name;
+        opt.textContent = `/${s.name} (${s.source})`;
+        sel.appendChild(opt);
+      }
+    }
+  };
+
+  $("skillSelect").onchange = (e) => {
+    const name = e.target.value;
+    if (!name) return;
+    const found = availableSkills.find((s) => s.name === name);
+    if (found && !selectedSkills.some((x) => x.name === name)) {
+      selectedSkills.push(found);
+      renderComposer();
+    }
+    e.target.value = "";
+  };
+
+  $("permToggleBtn").onclick = () => {
+    $("settingsPopover").classList.remove("open");
+    $("skillMenu").classList.remove("open");
+    $("permMenu").classList.toggle("open");
+  };
+
+  document.querySelectorAll("[data-perm-mode]").forEach((el) => {
+    el.onclick = async () => {
+      const mode = el.getAttribute("data-perm-mode");
+      $("permMenu").classList.remove("open");
+      await updateDefaults({ autoApprove: mode === "auto" });
+    };
+  });
+
+  $("refreshBtn").onclick = async () => {
+    $("refreshBtn").disabled = true;
+    try {
+      const res = await app.callServerTool({
+        name: "app_probe_catalog",
+        arguments: { cwd: $("cwdInput").value.trim() || undefined },
+      });
+      if (res?.structuredContent) applyState(res.structuredContent);
+    } finally {
+      $("refreshBtn").disabled = false;
+    }
+  };
+
+  $("effortSelect").onchange = async (e) => {
+    await updateDefaults({ effort: e.target.value });
+  };
+
+  $("modelSelect").onchange = async (e) => {
+    const model = e.target.value;
+    await updateDefaults({ model });
+    try {
+      const res = await app.callServerTool({
+        name: "app_probe_catalog",
+        arguments: { cwd: $("cwdInput").value.trim() || undefined, model },
+      });
+      if (res?.structuredContent) applyState(res.structuredContent);
+    } catch {
+      // ignore
+    }
+  };
+
+  $("roleSelect").onchange = async (e) => {
+    const role = e.target.value;
+    const preset = state.roleDefaults?.[role];
+    const patch = { role };
+    if (preset) {
+      patch.model = preset.model;
+      patch.effort = preset.effort;
+    }
+    await updateDefaults(patch);
+  };
+
+  $("cwdInput").onchange = async (e) => {
+    await updateDefaults({ cwd: e.target.value.trim() });
+  };
+
+  $("pickCwdBtn").onclick = async () => {
+    const btn = $("pickCwdBtn");
+    const hint = $("cwdHint");
+    btn.disabled = true;
+    if (hint) {
+      hint.style.display = "none";
+      hint.textContent = "";
+    }
+    try {
+      const res = await app.callServerTool({
+        name: "app_pick_directory",
+        arguments: { initialCwd: $("cwdInput").value.trim() || undefined },
+      });
+      if (res?.isError) {
+        const msg = res?.content?.[0]?.text || "目录选择失败";
+        if (hint) {
+          hint.textContent = msg;
+          hint.style.display = "block";
+        }
+      } else if (res?.structuredContent?.picked || res?.structuredContent?.defaults) {
+        applyState(res.structuredContent);
+      }
+    } catch (err) {
+      if (hint) {
+        const raw = err?.message || String(err || "");
+        hint.textContent = raw.includes("not found") || raw.includes("Unknown tool")
+          ? "DSH ACP 服务端仍是旧进程，请重启 Antigravity（或在 Plugins Manager 关闭再开启 DSH ACP）后重试。"
+          : `目录选择失败：${raw}`;
+        hint.style.display = "block";
+      }
+    } finally {
+      if ($("pickCwdBtn")) $("pickCwdBtn").disabled = false;
+    }
+  };
+
+  $("clearHistoryBtn").onclick = async () => {
+    const res = await app.callServerTool({ name: "app_clear_history", arguments: {} });
+    $("settingsPopover").classList.remove("open");
+    if (res?.structuredContent) applyState(res.structuredContent);
+  };
+
+  $("sendOrStopBtn").onclick = submitPrompt;
+
+  $("promptInput").addEventListener("input", (e) => {
+    const el = e.target;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    if (el.value.startsWith("/")) {
+      const q = el.value.slice(1).split(/\s/)[0];
+      if (!el.value.includes(" ")) {
+        $("skillMenu").classList.add("open");
+        loadSkillsList(q);
+      }
+    } else if ($("skillMenu").classList.contains("open") && document.activeElement !== $("skillSearchInput")) {
+      $("skillMenu").classList.remove("open");
+    }
+  });
+
+  $("promptInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      submitPrompt();
+    }
+  });
+}
+
+// Register handlers before connect()
+app.ontoolinput = () => {};
+app.ontoolresult = (result) => {
+  if (result?.structuredContent) {
+    composingNew = false;
+    applyState(result.structuredContent);
+  }
+};
+app.onhostcontextchanged = (ctx) => {
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+bindEvents();
+await app.connect();
+hostCaps = app.getHostCapabilities() || {};
+const ctx = app.getHostContext();
+if (ctx?.theme) applyDocumentTheme(ctx.theme);
+if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+try {
+  const initial = await app.callServerTool({ name: "app_get_state", arguments: {} });
+  if (initial?.structuredContent) applyState(initial.structuredContent);
+} catch {
+  render();
+}
