@@ -83,6 +83,7 @@ function main() {
     "package.json",
     "package-lock.json",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE",
     "assets",
     "dist",
