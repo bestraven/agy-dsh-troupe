@@ -17,11 +17,13 @@ const uiResult = await esbuild.build({
   write: false,
 });
 
-const jsCode = uiResult.outputFiles[0].text;
+const rawJsCode = uiResult.outputFiles[0].text;
+// Prevent literal "</script" inside bundled JS/dependencies from breaking HTML parsing
+const safeJsCode = rawJsCode.replace(/<\/(script)/gi, "<\\/$1");
 const template = fs.readFileSync(path.join(root, "src", "ui.html"), "utf8");
 const finalHtml = template.replace(
   "<!-- INLINE_SCRIPT -->",
-  () => `<script type="module">\n${jsCode}\n</script>`,
+  () => `<script type="module">\n${safeJsCode}\n</script>`,
 );
 fs.writeFileSync(path.join(distDir, "app.html"), finalHtml, "utf8");
 

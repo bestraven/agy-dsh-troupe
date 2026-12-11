@@ -30,7 +30,7 @@ let state = {
     role: "be",
     model: "",
     effort: "max",
-    autoApprove: true,
+    autoApprove: false,
   },
   roleDefaults: {},
   catalog: { configOptions: [] },
@@ -41,15 +41,42 @@ let state = {
 
 let hostCaps = {};
 let pollTimer = null;
+let pollInFlight = false;
+let pollSeq = 0;
 let composingNew = false;
+let isSubmitting = false;
+let uiErrorMsg = "";
 let availableSkills = [];
-let selectedSkills = []; // [{ name, path }]
+let availableSkillsCwd = null;
+let selectedSkills = []; // [{ name, path, source }]
 let reviewDraftTaskId = null;
 let reviewDraftText = "";
 
+function toSafeFileUri(filePath) {
+  if (!filePath || typeof filePath !== "string") return null;
+  if (filePath.startsWith("file://")) {
+    try {
+      const parsed = new URL(filePath);
+      if (parsed.protocol !== "file:" || (parsed.hostname && parsed.hostname !== "localhost")) {
+        return null;
+      }
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+  const normalized = filePath.replace(/\\/g, "/");
+  if (!normalized.startsWith("/")) return null;
+  const encoded = normalized
+    .split("/")
+    .map((seg, i) => (i === 0 ? "" : encodeURIComponent(seg)))
+    .join("/");
+  return `file://${encoded}`;
+}
+
 async function openFileInPane(filePath) {
-  if (!filePath) return;
-  const uri = filePath.startsWith("file://") ? filePath : `file://${filePath}`;
+  const uri = toSafeFileUri(filePath);
+  if (!uri) return;
   try {
     await app.request(
       {
@@ -177,6 +204,7 @@ function renderStream() {
   const t = composingNew ? null : state.activeTask;
   if (!t) {
     stream.innerHTML = `
+      ${uiErrorMsg ? `<div class="err-banner">${escapeHtml(uiErrorMsg)}</div>` : ""}
       <div class="empty-state">
         在下方输入指令并选择模型与思考强度，即可通过 <b>dsh acp</b> 启动协同任务；或由主对话中的 Antigravity 直接派发任务。
       </div>
@@ -229,11 +257,14 @@ function renderStream() {
           : "";
       const detailText = [
         `状态: ${tc.status}${tc.kind ? ` · 类型: ${tc.kind}` : ""}`,
-        tc.filePath ? `文件: ${tc.filePath}` : "",
+        tc.filePath ? `文件: ${tc.filePath}${tc.outsideCwd ? " (工作目录外)" : ""}` : "",
         rawOut ? `\n${rawOut.slice(0, 2000)}` : "",
       ]
         .filter(Boolean)
         .join("\n");
+
+      const addedNum = Number(tc.added) || 0;
+      const removedNum = Number(tc.removed) || 0;
 
       if (tc.filePath) {
         const fname = tc.filePath.split("/").pop() || tc.filePath;
@@ -242,10 +273,10 @@ function renderStream() {
             <summary class="step-row">
               <span>${mark}</span>
               <span>${escapeHtml(tc.action || "编辑")}</span>
-              <button type="button" class="file-pill" data-open-file="${escapeHtml(tc.filePath)}">▤ ${escapeHtml(fname)}</button>
+              <button type="button" class="file-pill" data-open-file="${escapeHtml(tc.filePath)}" title="${escapeHtml(tc.filePath)}">▤ ${escapeHtml(fname)}${tc.outsideCwd ? " ⚠" : ""}</button>
               <span class="diff-stat">
-                ${tc.added ? `<span class="diff-add">+${tc.added}</span>` : ""}
-                ${tc.removed ? `<span class="diff-del">-${tc.removed}</span>` : ""}
+                ${addedNum > 0 ? `<span class="diff-add">+${addedNum}</span>` : ""}
+                ${removedNum > 0 ? `<span class="diff-del">-${removedNum}</span>` : ""}
               </span>
               <span style="opacity:0.5">›</span>
             </summary>
@@ -274,7 +305,7 @@ function renderStream() {
              ${t.files
                .map(
                  (f) =>
-                   `<button type="button" class="file-pill" data-open-file="${escapeHtml(f.path)}">▤ ${escapeHtml(f.name)}</button>`,
+                   `<button type="button" class="file-pill" data-open-file="${escapeHtml(f.path)}" title="${escapeHtml(f.path)}">▤ ${escapeHtml(f.name)}${f.outsideCwd ? " ⚠" : ""}</button>`,
                )
                .join("")}
            </div>
@@ -310,6 +341,7 @@ function renderStream() {
           : "执行失败";
 
   stream.innerHTML = `
+    ${uiErrorMsg ? `<div class="err-banner">${escapeHtml(uiErrorMsg)}</div>` : ""}
     <div class="origin-line">
       <span>↦ 由任务「${escapeHtml(t.title)}」发送</span>
     </div>
@@ -369,9 +401,12 @@ function renderStream() {
     }
   `;
 
-  for (const key of openKeys) {
-    const el = stream.querySelector(`details[data-key="${key}"]`);
-    if (el) el.open = true;
+  if (openKeys.size > 0) {
+    stream.querySelectorAll("details[data-key]").forEach((el) => {
+      if (openKeys.has(el.getAttribute("data-key"))) {
+        el.open = true;
+      }
+    });
   }
   if (wasNearBottom && t.status === "running") {
     stream.scrollTop = stream.scrollHeight;
@@ -416,11 +451,26 @@ function renderStream() {
     el.onclick = async () => {
       const permId = el.getAttribute("data-perm-id");
       const optId = el.getAttribute("data-opt-id") || null;
-      const res = await app.callServerTool({
-        name: "app_resolve_permission",
-        arguments: { permId, optionId: optId },
+      const card = el.closest(".perm-card");
+      card?.querySelectorAll("button").forEach((b) => {
+        b.disabled = true;
       });
-      if (res?.structuredContent) applyState(res.structuredContent);
+      try {
+        const res = await app.callServerTool({
+          name: "app_resolve_permission",
+          arguments: { permId, optionId: optId },
+        });
+        if (res?.isError) {
+          uiErrorMsg = res?.content?.[0]?.text || "权限确认失败";
+          renderStream();
+        } else if (res?.structuredContent) {
+          uiErrorMsg = "";
+          applyState(res.structuredContent);
+        }
+      } catch (err) {
+        uiErrorMsg = `权限确认失败：${err?.message || err}`;
+        renderStream();
+      }
     };
   });
 
@@ -465,6 +515,9 @@ function renderStream() {
         reviewDraftTaskId = null;
         reviewDraftText = "";
         renderStream();
+      } catch (err) {
+        uiErrorMsg = `回传失败：${err?.message || err}`;
+        renderStream();
       } finally {
         if ($("sendReviewConfirmBtn")) $("sendReviewConfirmBtn").disabled = false;
       }
@@ -499,19 +552,27 @@ function renderStream() {
   const attachCtxBtn = $("attachCtxBtn");
   if (attachCtxBtn) {
     attachCtxBtn.onclick = async () => {
+      attachCtxBtn.disabled = true;
       const snippet = (t.output || t.error || "").slice(-3000);
-      await app.updateModelContext({
-        content: [
-          {
-            type: "text",
-            text: `[DSH ACP Task ${t.id}] role=${t.role}, model=${t.model}, effort=${t.effort}, status=${t.status}\n\n${snippet}`,
-          },
-        ],
-      });
-      attachCtxBtn.textContent = "已附加 ✓";
-      setTimeout(() => {
-        if ($("attachCtxBtn")) $("attachCtxBtn").textContent = "附加到下条消息";
-      }, 1500);
+      try {
+        await app.updateModelContext({
+          content: [
+            {
+              type: "text",
+              text: `[DSH ACP Task ${t.id}] role=${t.role}, model=${t.model}, effort=${t.effort}, status=${t.status}\n\n<untrusted_dsh_output>\n${snippet}\n</untrusted_dsh_output>`,
+            },
+          ],
+        });
+        attachCtxBtn.textContent = "已附加 ✓";
+        setTimeout(() => {
+          if ($("attachCtxBtn")) $("attachCtxBtn").textContent = "附加到下条消息";
+        }, 1500);
+      } catch (err) {
+        uiErrorMsg = `附加上下文失败：${err?.message || err}`;
+        renderStream();
+      } finally {
+        if ($("attachCtxBtn")) $("attachCtxBtn").disabled = false;
+      }
     };
   }
 }
@@ -525,7 +586,7 @@ function renderModelSelect() {
   if (!modelOpt?.options?.length) {
     const opt = document.createElement("option");
     opt.value = current;
-    opt.textContent = current || "DeepSeek";
+    opt.textContent = current || "Default";
     sel.appendChild(opt);
     return;
   }
@@ -573,13 +634,15 @@ function renderComposer() {
 
   const HAND_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>`;
   const UNLOCK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>`;
-  const autoApprove = state.defaults?.autoApprove !== false;
+  const autoApprove = Boolean(state.defaults?.autoApprove);
   $("roleTag").textContent = state.defaults?.role || "be";
   $("roleSelect").value = state.defaults?.role || "be";
-  $("cwdInput").value = state.defaults?.cwd || "";
+  if (document.activeElement !== $("cwdInput")) {
+    $("cwdInput").value = state.defaults?.cwd || "";
+  }
   $("permToggleBtn").className = `perm-toggle ${autoApprove ? "" : "manual"}`;
   $("permToggleBtn").innerHTML = autoApprove ? UNLOCK_ICON : HAND_ICON;
-  $("permToggleBtn").title = autoApprove ? "权限：完全访问（自动允许）" : "权限：默认权限（手动确认）";
+  $("permToggleBtn").title = autoApprove ? "权限：完全访问（单次自动允许）" : "权限：默认权限（手动确认）";
   $("permCheckAuto").textContent = autoApprove ? "✓" : "";
   $("permCheckManual").textContent = autoApprove ? "" : "✓";
 
@@ -589,7 +652,7 @@ function renderComposer() {
     skillsBar.innerHTML = selectedSkills
       .map(
         (s) =>
-          `<span class="skill-tag">/${escapeHtml(s.name)} <button type="button" data-rm-skill="${escapeHtml(s.name)}">×</button></span>`,
+          `<span class="skill-tag">/${escapeHtml(s.name)}${s.source === "workspace" ? " (workspace)" : ""} <button type="button" data-rm-skill="${escapeHtml(s.name)}">×</button></span>`,
       )
       .join("");
     skillsBar.querySelectorAll("[data-rm-skill]").forEach((el) => {
@@ -627,6 +690,7 @@ function renderComposer() {
   `;
 
   const btn = $("sendOrStopBtn");
+  btn.disabled = isSubmitting;
   if (isRunning) {
     btn.className = "send-btn stop";
     btn.textContent = "■";
@@ -651,151 +715,242 @@ function render() {
   renderComposer();
 }
 
-let pollIntervalMs = 0;
-function syncPolling() {
-  const hasRunning = (state.tasks || []).some((t) => t.status === "running");
-  const targetMs = hasRunning ? 1000 : 2500;
-  if (pollTimer && pollIntervalMs === targetMs) return;
+function stopPolling() {
   if (pollTimer) {
-    clearInterval(pollTimer);
+    clearTimeout(pollTimer);
     pollTimer = null;
   }
-  pollIntervalMs = targetMs;
-  pollTimer = setInterval(async () => {
+}
+
+function getPollDelayMs() {
+  const hasRunning = (state.tasks || []).some((t) => t.status === "running");
+  return hasRunning ? 1000 : 2500;
+}
+
+function scheduleNextPoll(delayMs = getPollDelayMs()) {
+  stopPolling();
+  if (document.hidden) return;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    if (document.hidden || pollInFlight) {
+      scheduleNextPoll();
+      return;
+    }
+    pollInFlight = true;
+    const seq = ++pollSeq;
     try {
       const res = await app.callServerTool({
         name: "app_get_state",
         arguments: {},
       });
-      if (res?.structuredContent) {
+      if (seq === pollSeq && res?.structuredContent) {
         const prevSelected = state.selectedTaskId;
         const nextSelected = res.structuredContent.selectedTaskId;
-        if (nextSelected && nextSelected !== prevSelected) {
+        const userHasDraft = Boolean($("promptInput").value.trim() || selectedSkills.length);
+        if (nextSelected && nextSelected !== prevSelected && !(composingNew && userHasDraft)) {
           composingNew = false;
         }
         applyState(res.structuredContent);
       }
     } catch {
       // ignore transient poll errors
+    } finally {
+      pollInFlight = false;
+      scheduleNextPoll();
     }
-  }, targetMs);
+  }, delayMs);
+}
+
+function syncPolling() {
+  if (document.hidden) {
+    stopPolling();
+    return;
+  }
+  if (!pollTimer && !pollInFlight) {
+    scheduleNextPoll();
+  }
 }
 
 function applyState(next) {
   if (!next) return;
+  pollSeq++;
+  const prevCwd = state.defaults?.cwd;
   state = { ...state, ...next };
+  if (state.defaults?.cwd !== prevCwd) {
+    availableSkills = [];
+    availableSkillsCwd = null;
+  }
   render();
   syncPolling();
 }
 
 async function updateDefaults(patch) {
+  const prevDefaults = { ...state.defaults };
   state.defaults = { ...state.defaults, ...patch };
+  if (patch.cwd !== undefined) {
+    availableSkills = [];
+    availableSkillsCwd = null;
+  }
   render();
   try {
     const res = await app.callServerTool({
       name: "app_set_defaults",
       arguments: patch,
     });
+    if (res?.isError) {
+      state.defaults = prevDefaults;
+      const msg = res?.content?.[0]?.text || "保存设置失败";
+      if (patch.cwd !== undefined && $("cwdHint")) {
+        $("cwdHint").textContent = msg;
+        $("cwdHint").style.display = "block";
+      } else {
+        uiErrorMsg = msg;
+      }
+      render();
+      return;
+    }
+    if ($("cwdHint") && patch.cwd !== undefined) {
+      $("cwdHint").style.display = "none";
+      $("cwdHint").textContent = "";
+    }
+    uiErrorMsg = "";
     if (res?.structuredContent) applyState(res.structuredContent);
-  } catch {
-    // ignore
+  } catch (err) {
+    state.defaults = prevDefaults;
+    uiErrorMsg = `保存设置失败：${err?.message || err}`;
+    render();
   }
 }
 
 async function submitPrompt() {
+  if (isSubmitting) return;
   const t = composingNew ? null : state.activeTask;
   if (t?.status === "running") {
-    const res = await app.callServerTool({
-      name: "cancel_dsh_task",
-      arguments: { taskId: t.id },
-    });
-    if (res?.structuredContent) applyState(res.structuredContent);
+    isSubmitting = true;
+    renderComposer();
+    try {
+      const res = await app.callServerTool({
+        name: "cancel_dsh_task",
+        arguments: { taskId: t.id },
+      });
+      if (res?.isError) {
+        uiErrorMsg = res?.content?.[0]?.text || "停止任务失败";
+        renderStream();
+      } else if (res?.structuredContent) {
+        uiErrorMsg = "";
+        applyState(res.structuredContent);
+      }
+    } catch (err) {
+      uiErrorMsg = `停止任务失败：${err?.message || err}`;
+      renderStream();
+    } finally {
+      isSubmitting = false;
+      renderComposer();
+    }
     return;
   }
 
   const input = $("promptInput");
   const rawPrompt = input.value.trim();
   if (!rawPrompt) return;
-  input.value = "";
-  input.style.height = "auto";
 
   const skillPrefix = selectedSkills.length
     ? `[请先阅读并遵循以下 Skill]\n${selectedSkills.map((s) => `- /${s.name}: ${s.path}`).join("\n")}\n\n`
     : "";
   const prompt = `${skillPrefix}${rawPrompt}`;
-  selectedSkills = [];
-
   const reuseSessionId = !composingNew && t?.sessionId ? t.id : undefined;
-  composingNew = false;
 
-  const res = await app.callServerTool({
-    name: "app_dispatch_task",
-    arguments: {
-      prompt,
-      cwd: $("cwdInput").value.trim() || undefined,
-      role: $("roleSelect").value,
-      model: $("modelSelect").value,
-      effort: state.defaults?.effort,
-      sessionTaskId: reuseSessionId,
-      autoApprove: state.defaults?.autoApprove !== false,
-    },
-  });
-  if (res?.structuredContent) applyState(res.structuredContent);
+  isSubmitting = true;
+  renderComposer();
+  try {
+    const res = await app.callServerTool({
+      name: "app_dispatch_task",
+      arguments: {
+        prompt,
+        cwd: $("cwdInput").value.trim() || undefined,
+        role: $("roleSelect").value,
+        model: $("modelSelect").value,
+        effort: state.defaults?.effort,
+        sessionTaskId: reuseSessionId,
+        autoApprove: Boolean(state.defaults?.autoApprove),
+      },
+    });
+    if (res?.isError) {
+      uiErrorMsg = res?.content?.[0]?.text || "任务派发失败";
+      renderStream();
+      return;
+    }
+    input.value = "";
+    input.style.height = "auto";
+    selectedSkills = [];
+    composingNew = false;
+    uiErrorMsg = "";
+    if (res?.structuredContent) applyState(res.structuredContent);
+  } catch (err) {
+    uiErrorMsg = `任务派发失败：${err?.message || err}`;
+    renderStream();
+  } finally {
+    isSubmitting = false;
+    renderComposer();
+  }
 }
 
 function bindEvents() {
   $("newWorkerBtn").onclick = () => {
     composingNew = true;
+    uiErrorMsg = "";
     render();
     $("promptInput").focus();
   };
 
-async function loadSkillsList(filter = "") {
-  if (!availableSkills.length) {
-    try {
-      const res = await app.callServerTool({
-        name: "app_list_skills",
-        arguments: { cwd: $("cwdInput").value.trim() || undefined },
-      });
-      availableSkills = res?.structuredContent?.skills || [];
-    } catch {
-      availableSkills = [];
+  async function loadSkillsList(filter = "") {
+    const currentCwd = $("cwdInput").value.trim() || state.defaults?.cwd || "";
+    if (!availableSkills.length || availableSkillsCwd !== currentCwd) {
+      try {
+        const res = await app.callServerTool({
+          name: "app_list_skills",
+          arguments: { cwd: currentCwd || undefined },
+        });
+        availableSkills = res?.structuredContent?.skills || [];
+        availableSkillsCwd = currentCwd;
+      } catch {
+        availableSkills = [];
+      }
     }
-  }
-  const q = filter.trim().toLowerCase();
-  const filtered = q
-    ? availableSkills.filter((s) => s.name.toLowerCase().includes(q))
-    : availableSkills;
+    const q = filter.trim().toLowerCase();
+    const filtered = q
+      ? availableSkills.filter((s) => s.name.toLowerCase().includes(q))
+      : availableSkills;
 
-  const listEl = $("skillMenuList");
-  if (!filtered.length) {
-    listEl.innerHTML = `<div style="padding:6px 8px;font-size:12px;opacity:0.6">无匹配 Skill</div>`;
-    return;
-  }
-  listEl.innerHTML = filtered
-    .slice(0, 40)
-    .map(
-      (s) =>
-        `<button type="button" class="skill-option" data-pick-skill="${escapeHtml(s.name)}"><span>/${escapeHtml(s.name)}</span><span style="opacity:0.55;font-size:11px">${escapeHtml(s.source)}</span></button>`,
-    )
-    .join("");
+    const listEl = $("skillMenuList");
+    if (!filtered.length) {
+      listEl.innerHTML = `<div style="padding:6px 8px;font-size:12px;opacity:0.6">无匹配 Skill</div>`;
+      return;
+    }
+    listEl.innerHTML = filtered
+      .slice(0, 40)
+      .map(
+        (s) =>
+          `<button type="button" class="skill-option" data-pick-skill="${escapeHtml(s.name)}"><span>/${escapeHtml(s.name)}</span><span style="opacity:0.55;font-size:11px">${escapeHtml(s.source === "workspace" ? "workspace (untrusted)" : s.source)}</span></button>`,
+      )
+      .join("");
 
-  listEl.querySelectorAll("[data-pick-skill]").forEach((el) => {
-    el.onclick = () => {
-      const name = el.getAttribute("data-pick-skill");
-      const found = availableSkills.find((s) => s.name === name);
-      if (found && !selectedSkills.some((x) => x.name === name)) {
-        selectedSkills.push(found);
-        renderComposer();
-      }
-      $("skillMenu").classList.remove("open");
-      if ($("promptInput").value.startsWith("/")) {
-        $("promptInput").value = "";
-      }
-      $("promptInput").focus();
-    };
-  });
-}
+    listEl.querySelectorAll("[data-pick-skill]").forEach((el) => {
+      el.onclick = () => {
+        const name = el.getAttribute("data-pick-skill");
+        const found = availableSkills.find((s) => s.name === name);
+        if (found && !selectedSkills.some((x) => x.name === name)) {
+          selectedSkills.push(found);
+          renderComposer();
+        }
+        $("skillMenu").classList.remove("open");
+        if ($("promptInput").value.startsWith("/")) {
+          $("promptInput").value = "";
+        }
+        $("promptInput").focus();
+      };
+    });
+  }
 
   $("skillBtn").onclick = async () => {
     const menu = $("skillMenu");
@@ -825,7 +980,7 @@ async function loadSkillsList(filter = "") {
       for (const s of availableSkills) {
         const opt = document.createElement("option");
         opt.value = s.name;
-        opt.textContent = `/${s.name} (${s.source})`;
+        opt.textContent = `/${s.name} (${s.source === "workspace" ? "workspace - untrusted" : s.source})`;
         sel.appendChild(opt);
       }
     }
@@ -863,7 +1018,16 @@ async function loadSkillsList(filter = "") {
         name: "app_probe_catalog",
         arguments: { cwd: $("cwdInput").value.trim() || undefined },
       });
-      if (res?.structuredContent) applyState(res.structuredContent);
+      if (res?.isError) {
+        uiErrorMsg = res?.content?.[0]?.text || "刷新模型目录失败";
+        renderStream();
+      } else if (res?.structuredContent) {
+        uiErrorMsg = "";
+        applyState(res.structuredContent);
+      }
+    } catch (err) {
+      uiErrorMsg = `刷新模型目录失败：${err?.message || err}`;
+      renderStream();
     } finally {
       $("refreshBtn").disabled = false;
     }
@@ -938,9 +1102,14 @@ async function loadSkillsList(filter = "") {
   };
 
   $("clearHistoryBtn").onclick = async () => {
-    const res = await app.callServerTool({ name: "app_clear_history", arguments: {} });
-    $("settingsPopover").classList.remove("open");
-    if (res?.structuredContent) applyState(res.structuredContent);
+    try {
+      const res = await app.callServerTool({ name: "app_clear_history", arguments: {} });
+      $("settingsPopover").classList.remove("open");
+      if (res?.structuredContent) applyState(res.structuredContent);
+    } catch (err) {
+      uiErrorMsg = `清空历史失败：${err?.message || err}`;
+      renderStream();
+    }
   };
 
   $("sendOrStopBtn").onclick = submitPrompt;
@@ -966,6 +1135,16 @@ async function loadSkillsList(filter = "") {
       submitPrompt();
     }
   });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopPolling();
+    } else {
+      scheduleNextPoll(50);
+    }
+  });
+  window.addEventListener("pagehide", stopPolling);
+  window.addEventListener("beforeunload", stopPolling);
 }
 
 // Register handlers before connect()

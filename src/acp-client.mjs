@@ -36,19 +36,63 @@ function buildEnv() {
  * Lightweight ACP (Agent Client Protocol) stdio client for `dsh acp`.
  */
 export class DshAcpClient {
-  constructor({ cwd, onUpdate, onStderr, onExit, onPermissionRequest, autoApprove = true } = {}) {
+  constructor({ cwd, onUpdate, onStderr, onExit, onPermissionRequest, autoApprove = false } = {}) {
     this.cwd = cwd || process.cwd();
     this.onUpdate = onUpdate || (() => {});
     this.onStderr = onStderr || (() => {});
     this.onExit = onExit || (() => {});
     this.onPermissionRequest = onPermissionRequest || null;
-    this.autoApprove = autoApprove;
+    this.autoApprove = Boolean(autoApprove);
     this.nextId = 1;
     this.pending = new Map();
     this.proc = null;
+    this.rl = null;
     this.sessionId = null;
     this.configOptions = [];
     this.closed = false;
+    this.busy = false;
+    this.activeTaskId = null;
+    this._exitNotified = false;
+    this._killTimer = null;
+    this._forceKillTimer = null;
+  }
+
+  _clearKillTimers() {
+    if (this._killTimer) {
+      clearTimeout(this._killTimer);
+      this._killTimer = null;
+    }
+    if (this._forceKillTimer) {
+      clearTimeout(this._forceKillTimer);
+      this._forceKillTimer = null;
+    }
+  }
+
+  _rejectAllPending(err) {
+    for (const [, p] of this.pending) {
+      p.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  _emitExitOnce(info) {
+    if (this._exitNotified) return;
+    this._exitNotified = true;
+    this.closed = true;
+    this.busy = false;
+    this._clearKillTimers();
+    try {
+      this.rl?.close();
+    } catch {
+      // ignore
+    }
+    const err = new Error(
+      info?.error
+        ? `dsh acp error: ${info.error}`
+        : `dsh acp exited (code=${info?.code}, signal=${info?.signal})`,
+    );
+    this._rejectAllPending(err);
+    this.onExit(info);
   }
 
   start() {
@@ -59,8 +103,14 @@ export class DshAcpClient {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    const rl = readline.createInterface({ input: this.proc.stdout });
-    rl.on("line", (line) => {
+    this.proc.stdin.on("error", (err) => {
+      if (!this.closed) {
+        this.onStderr(`[stdin-error] ${err.message}`);
+      }
+    });
+
+    this.rl = readline.createInterface({ input: this.proc.stdout });
+    this.rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
       let msg;
@@ -78,22 +128,13 @@ export class DshAcpClient {
       if (text) this.onStderr(text);
     });
 
-    this.proc.on("exit", (code, signal) => {
-      this.closed = true;
-      for (const [, p] of this.pending) {
-        p.reject(new Error(`dsh acp exited (code=${code}, signal=${signal})`));
-      }
-      this.pending.clear();
-      this.onExit({ code, signal });
+    // Listen to 'close' rather than 'exit' so stdout/stderr pipes finish flushing first.
+    this.proc.on("close", (code, signal) => {
+      this._emitExitOnce({ code, signal });
     });
 
     this.proc.on("error", (err) => {
-      this.closed = true;
-      for (const [, p] of this.pending) {
-        p.reject(err);
-      }
-      this.pending.clear();
-      this.onExit({ code: -1, error: err.message });
+      this._emitExitOnce({ code: -1, error: err.message });
     });
   }
 
@@ -126,14 +167,21 @@ export class DshAcpClient {
 
     // Server-initiated request (e.g. session/request_permission)
     if (msg.id != null && msg.method) {
-      this._handleServerRequest(msg);
+      this._handleServerRequest(msg).catch((err) => {
+        this.onStderr(`[acp-req-error] ${err.message}`);
+      });
     }
   }
 
   async _handleServerRequest(msg) {
     if (msg.method === "session/request_permission") {
-      const options = msg.params?.options || [];
-      if (this.autoApprove && options.length > 0) {
+      const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
+      // Only auto-approve allow_once; never escalate to allow_always or arbitrary options[0]
+      const allowOnce = this.autoApprove
+        ? options.find((o) => o.kind === "allow_once")
+        : null;
+
+      if (allowOnce) {
         this.onUpdate({
           sessionId: msg.params?.sessionId,
           update: {
@@ -143,29 +191,28 @@ export class DshAcpClient {
             autoApproved: true,
           },
         });
-        const preferred =
-          options.find((o) => o.kind === "allow_always") ||
-          options.find((o) => o.kind === "allow_once") ||
-          options[0];
-        this._sendRaw({
+        this._trySendRaw({
           jsonrpc: "2.0",
           id: msg.id,
-          result: { outcome: { outcome: "selected", optionId: preferred.optionId } },
+          result: { outcome: { outcome: "selected", optionId: allowOnce.optionId } },
         });
       } else if (this.onPermissionRequest && options.length > 0) {
         const optionId = await this.onPermissionRequest({
           toolCall: msg.params?.toolCall,
           options,
         });
-        this._sendRaw({
+        if (this.closed) return;
+        const validOption =
+          optionId && options.some((o) => o.optionId === optionId) ? optionId : null;
+        this._trySendRaw({
           jsonrpc: "2.0",
           id: msg.id,
-          result: optionId
-            ? { outcome: { outcome: "selected", optionId } }
+          result: validOption
+            ? { outcome: { outcome: "selected", optionId: validOption } }
             : { outcome: { outcome: "cancelled" } },
         });
       } else {
-        this._sendRaw({
+        this._trySendRaw({
           jsonrpc: "2.0",
           id: msg.id,
           result: { outcome: { outcome: "cancelled" } },
@@ -174,7 +221,7 @@ export class DshAcpClient {
       return;
     }
 
-    this._sendRaw({
+    this._trySendRaw({
       jsonrpc: "2.0",
       id: msg.id,
       error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
@@ -182,13 +229,28 @@ export class DshAcpClient {
   }
 
   _sendRaw(payload) {
-    if (!this.proc || this.closed || !this.proc.stdin.writable) {
+    if (!this.proc || this.closed || !this.proc.stdin || !this.proc.stdin.writable) {
       throw new Error("dsh acp stdin is not writable");
     }
     this.proc.stdin.write(JSON.stringify(payload) + "\n");
   }
 
+  _trySendRaw(payload) {
+    try {
+      this._sendRaw(payload);
+      return true;
+    } catch (err) {
+      if (!this.closed) {
+        this.onStderr(`[send-error] ${err.message}`);
+      }
+      return false;
+    }
+  }
+
   request(method, params, timeoutMs = 60000) {
+    if (this.closed) {
+      return Promise.reject(new Error("dsh acp client is closed"));
+    }
     this.start();
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -210,7 +272,13 @@ export class DshAcpClient {
         },
       });
 
-      this._sendRaw({ jsonrpc: "2.0", id, method, params });
+      try {
+        this._sendRaw({ jsonrpc: "2.0", id, method, params });
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -272,18 +340,47 @@ export class DshAcpClient {
   }
 
   dispose() {
+    if (this.closed && !this.proc) return;
     this.closed = true;
-    if (this.proc) {
+    this.busy = false;
+    this._rejectAllPending(new Error("dsh acp client disposed"));
+    try {
+      this.rl?.close();
+    } catch {
+      // ignore
+    }
+    const proc = this.proc;
+    if (proc) {
       try {
-        this.proc.stdin.end();
+        proc.stdin?.end();
       } catch {
         // ignore
       }
-      setTimeout(() => {
-        if (this.proc && !this.proc.killed) {
-          this.proc.kill("SIGTERM");
-        }
-      }, 300);
+      const isAlive = () => proc.exitCode === null && proc.signalCode === null;
+      if (isAlive() && !this._killTimer) {
+        this._killTimer = setTimeout(() => {
+          this._killTimer = null;
+          if (isAlive()) {
+            try {
+              proc.kill("SIGTERM");
+            } catch {
+              // ignore
+            }
+            this._forceKillTimer = setTimeout(() => {
+              this._forceKillTimer = null;
+              if (isAlive()) {
+                try {
+                  proc.kill("SIGKILL");
+                } catch {
+                  // ignore
+                }
+              }
+            }, 2000);
+            this._forceKillTimer.unref?.();
+          }
+        }, 300);
+        this._killTimer.unref?.();
+      }
     }
   }
 }
@@ -292,7 +389,7 @@ export class DshAcpClient {
  * Probe available models and reasoning_effort options from `dsh acp`.
  */
 export async function probeDshCatalog(cwd, model) {
-  const client = new DshAcpClient({ cwd });
+  const client = new DshAcpClient({ cwd, autoApprove: false });
   try {
     const init = await client.initialize();
     const session = await client.newSession(cwd);

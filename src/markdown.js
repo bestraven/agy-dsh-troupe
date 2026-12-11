@@ -5,7 +5,8 @@ export function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function safeHref(href) {
@@ -48,6 +49,14 @@ const renderer = {
     const url = escapeHtml(safeHref(href));
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
     return `<a href="${url}"${titleAttr} target="_blank" rel="noopener noreferrer">${text}</a>`;
+  },
+  image({ href, title, text }) {
+    const safeUrl = safeHref(href);
+    const label = escapeHtml(text || title || safeUrl);
+    if (safeUrl !== "#") {
+      return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">[图片: ${label}]</a>`;
+    }
+    return `<span>[图片: ${label}]</span>`;
   },
 };
 

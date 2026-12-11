@@ -63,6 +63,7 @@ node scripts/install.mjs --uninstall
 | :--- | :--- |
 | `DSH_BIN` | 手动指定 `dsh` 可执行文件路径 |
 | `DSH_DEFAULT_MODEL` | 默认 `dsh` 模型 JSON 对，例如 `["provider","model-id"]`（未设置时沿用本机 `dsh` 默认配置） |
+| `DSH_PROMPT_IDLE_MS` | 活跃任务无响应的空闲超时时间（毫秒，默认 `900000` 即 15 分钟；设为 `0` 可关闭） |
 
 ### 项目级配置（可选）
 

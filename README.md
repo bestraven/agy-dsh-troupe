@@ -63,6 +63,7 @@ Invoke directly in an Antigravity conversation:
 | :--- | :--- |
 | `DSH_BIN` | Explicit path to the `dsh` executable |
 | `DSH_DEFAULT_MODEL` | Default `dsh` model JSON pair, e.g. `["provider","model-id"]` (defaults to your local `dsh` config when unset) |
+| `DSH_PROMPT_IDLE_MS` | Idle watchdog timeout in ms for an active prompt with no output/updates (defaults to `900000` = 15 min; `0` disables) |
 
 ### Per-Repository Configuration (Optional)
 
