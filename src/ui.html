@@ -772,10 +772,97 @@
       font-size: 12px;
     }
     .skill-list {
+      flex: 1;
+      min-height: 0;
       overflow-y: auto;
+      overscroll-behavior: contain;
       display: flex;
       flex-direction: column;
       gap: 2px;
+    }
+    .model-picker-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 165px;
+      min-width: 0;
+      text-align: left;
+    }
+    .model-picker-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .model-picker-caret {
+      opacity: 0.7;
+      flex-shrink: 0;
+      font-size: 10px;
+      line-height: 1;
+    }
+    .model-menu {
+      margin: 0 12px 6px;
+      padding: 8px;
+      border-radius: 10px;
+      border: 1px solid var(--color-border-primary, rgba(255,255,255,0.16));
+      background: var(--color-background-secondary, #1e1f20);
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      max-height: min(280px, 46vh);
+      flex-shrink: 0;
+    }
+    .model-menu.open { display: flex; }
+    .model-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .model-group-label {
+      padding: 6px 8px 2px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--color-text-secondary, #9aa0a6);
+      position: sticky;
+      top: 0;
+      background: var(--color-background-secondary, #1e1f20);
+      z-index: 1;
+    }
+    .model-option {
+      text-align: left;
+      border: none;
+      background: transparent;
+      color: var(--color-text-primary, #e3e3e3);
+      padding: 5px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .model-option:hover {
+      background: rgba(255,255,255,0.08);
+    }
+    .model-option.selected {
+      background: rgba(96, 165, 250, 0.14);
+    }
+    .model-option-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .model-option-check {
+      font-size: 12px;
+      color: #60a5fa;
+      flex-shrink: 0;
     }
     .skill-option {
       text-align: left;
@@ -934,6 +1021,11 @@
       </button>
     </div>
 
+    <div id="modelMenu" class="model-menu" role="listbox" aria-label="选择 DSH 模型">
+      <input id="modelSearchInput" class="skill-search" type="text" placeholder="搜索模型（如 deepseek、claude、gpt）..." />
+      <div id="modelMenuList" class="model-list"></div>
+    </div>
+
     <div class="composer-wrap">
       <div id="statusStrip" class="status-strip"></div>
       <div class="composer">
@@ -946,7 +1038,10 @@
             <button type="button" id="permToggleBtn" class="perm-toggle" title="权限设置"></button>
           </div>
           <div class="toolbar-right">
-            <select id="modelSelect" class="inline-select" title="选择 DSH 模型"></select>
+            <button type="button" id="modelSelectBtn" class="inline-select model-picker-btn" title="选择 DSH 模型" aria-haspopup="listbox" aria-expanded="false">
+              <span id="modelSelectLabel" class="model-picker-label">Default</span>
+              <span class="model-picker-caret" aria-hidden="true">▾</span>
+            </button>
             <span style="color:var(--color-text-tertiary,#666)">·</span>
             <select id="effortSelect" class="inline-select" style="max-width:88px" title="选择思考强度"></select>
             <button type="button" id="sendOrStopBtn" class="send-btn" title="发送">↑</button>

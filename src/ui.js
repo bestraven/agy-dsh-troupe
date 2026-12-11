@@ -51,6 +51,9 @@ let availableSkillsCwd = null;
 let selectedSkills = []; // [{ name, path, source }]
 let reviewDraftTaskId = null;
 let reviewDraftText = "";
+let lastModelSig = "";
+let lastEffortSig = "";
+let modelFilterText = "";
 
 function toSafeFileUri(filePath) {
   if (!filePath || typeof filePath !== "string") return null;
@@ -111,6 +114,10 @@ function renderEffortSelect() {
   if (!validValues.has(current)) {
     current = options[options.length - 1]?.value ?? "";
   }
+
+  const sig = JSON.stringify({ current, options });
+  if (sig === lastEffortSig || document.activeElement === sel) return;
+  lastEffortSig = sig;
 
   sel.innerHTML = "";
   for (const o of options) {
@@ -577,40 +584,139 @@ function renderStream() {
   }
 }
 
-function renderModelSelect() {
-  const sel = $("modelSelect");
+function getModelSelectionInfo() {
   const modelOpt = getConfigOption("model");
-  const current = state.defaults?.model || modelOpt?.currentValue || "";
-  sel.innerHTML = "";
+  const rawOptions = Array.isArray(modelOpt?.options) ? modelOpt.options : [];
+  const rawCurrent = state.defaults?.model || modelOpt?.currentValue || "";
 
-  if (!modelOpt?.options?.length) {
-    const opt = document.createElement("option");
-    opt.value = current;
-    opt.textContent = current || "Default";
-    sel.appendChild(opt);
-    return;
-  }
-
-  for (const item of modelOpt.options) {
+  const flat = [];
+  for (const item of rawOptions) {
     if (Array.isArray(item.options)) {
-      const grp = document.createElement("optgroup");
-      grp.label = item.name || item.group || "Models";
       for (const sub of item.options) {
-        const opt = document.createElement("option");
-        opt.value = sub.value;
-        opt.textContent = sub.name || sub.value;
-        if (sub.value === current) opt.selected = true;
-        grp.appendChild(opt);
+        flat.push({
+          value: sub.value,
+          name: sub.name || sub.value,
+          group: item.name || item.group || "Models",
+        });
       }
-      sel.appendChild(grp);
-    } else {
-      const opt = document.createElement("option");
-      opt.value = item.value;
-      opt.textContent = item.name || item.value;
-      if (item.value === current) opt.selected = true;
-      sel.appendChild(opt);
+    } else if (item && item.value !== undefined) {
+      flat.push({
+        value: item.value,
+        name: item.name || item.value,
+        group: "",
+      });
     }
   }
+
+  let matched = flat.find((o) => o.value === rawCurrent);
+  let value = rawCurrent;
+  if (!matched && !rawCurrent && flat.length > 0) {
+    matched = flat[0];
+    value = matched.value;
+  }
+
+  const label = matched?.name || value || "Default";
+  return { value, label, rawOptions, flat };
+}
+
+function renderModelMenuList() {
+  const listEl = $("modelMenuList");
+  if (!listEl) return;
+  const prevScrollTop = listEl.scrollTop;
+  const { value: current, rawOptions } = getModelSelectionInfo();
+  const q = modelFilterText.trim().toLowerCase();
+
+  if (!rawOptions.length) {
+    listEl.innerHTML = `
+      <button type="button" class="model-option selected" data-pick-model="${escapeHtml(current)}">
+        <span class="model-option-name">${escapeHtml(current || "Default")}</span>
+        <span class="model-option-check">✓</span>
+      </button>
+      <div style="padding:4px 8px;font-size:11px;opacity:0.6">可点击右上角 ↻ 刷新完整模型目录</div>
+    `;
+  } else {
+    const blocks = [];
+    for (const item of rawOptions) {
+      if (Array.isArray(item.options)) {
+        const groupName = item.name || item.group || "Models";
+        const subs = q
+          ? item.options.filter(
+              (sub) =>
+                String(sub.name || "").toLowerCase().includes(q) ||
+                String(sub.value || "").toLowerCase().includes(q) ||
+                groupName.toLowerCase().includes(q),
+            )
+          : item.options;
+        if (!subs.length) continue;
+        blocks.push(`<div class="model-group-label">${escapeHtml(groupName)}</div>`);
+        for (const sub of subs) {
+          const isSelected = sub.value === current;
+          blocks.push(`
+            <button type="button" class="model-option ${isSelected ? "selected" : ""}" data-pick-model="${escapeHtml(sub.value)}" title="${escapeHtml(sub.value)}">
+              <span class="model-option-name">${escapeHtml(sub.name || sub.value)}</span>
+              <span class="model-option-check">${isSelected ? "✓" : ""}</span>
+            </button>
+          `);
+        }
+      } else if (item && item.value !== undefined) {
+        const name = item.name || item.value;
+        if (
+          q &&
+          !String(name).toLowerCase().includes(q) &&
+          !String(item.value).toLowerCase().includes(q)
+        ) {
+          continue;
+        }
+        const isSelected = item.value === current;
+        blocks.push(`
+          <button type="button" class="model-option ${isSelected ? "selected" : ""}" data-pick-model="${escapeHtml(item.value)}" title="${escapeHtml(item.value)}">
+            <span class="model-option-name">${escapeHtml(name)}</span>
+            <span class="model-option-check">${isSelected ? "✓" : ""}</span>
+          </button>
+        `);
+      }
+    }
+
+    listEl.innerHTML = blocks.length
+      ? blocks.join("")
+      : `<div style="padding:6px 8px;font-size:12px;opacity:0.6">无匹配模型</div>`;
+  }
+
+  listEl.scrollTop = prevScrollTop;
+
+  listEl.querySelectorAll("[data-pick-model]").forEach((el) => {
+    el.onclick = async () => {
+      const model = el.getAttribute("data-pick-model") || "";
+      $("modelMenu").classList.remove("open");
+      $("modelSelectBtn")?.setAttribute("aria-expanded", "false");
+      if (model === getModelSelectionInfo().value) return;
+      await updateDefaults({ model });
+      try {
+        const res = await app.callServerTool({
+          name: "app_probe_catalog",
+          arguments: { cwd: $("cwdInput").value.trim() || undefined, model },
+        });
+        if (res?.structuredContent) applyState(res.structuredContent);
+      } catch {
+        // ignore
+      }
+    };
+  });
+}
+
+function renderModelSelect() {
+  const btn = $("modelSelectBtn");
+  const labelEl = $("modelSelectLabel");
+  if (!btn || !labelEl) return;
+
+  const { value, label, rawOptions } = getModelSelectionInfo();
+  labelEl.textContent = label;
+  btn.title = value ? `选择 DSH 模型：${label} (${value})` : "选择 DSH 模型";
+
+  const sig = JSON.stringify({ value, rawOptions, filter: modelFilterText });
+  if (sig === lastModelSig) return;
+  lastModelSig = sig;
+  renderModelMenuList();
 }
 
 function renderComposer() {
@@ -869,7 +975,7 @@ async function submitPrompt() {
         prompt,
         cwd: $("cwdInput").value.trim() || undefined,
         role: $("roleSelect").value,
-        model: $("modelSelect").value,
+        model: getModelSelectionInfo().value,
         effort: state.defaults?.effort,
         sessionTaskId: reuseSessionId,
         autoApprove: Boolean(state.defaults?.autoApprove),
@@ -952,10 +1058,20 @@ function bindEvents() {
     });
   }
 
+  function closePopovers(exceptId = "") {
+    for (const id of ["settingsPopover", "skillMenu", "permMenu", "modelMenu"]) {
+      if (id !== exceptId) $(id)?.classList.remove("open");
+    }
+    $("modelSelectBtn")?.setAttribute(
+      "aria-expanded",
+      $("modelMenu")?.classList.contains("open") ? "true" : "false",
+    );
+  }
+
   $("skillBtn").onclick = async () => {
     const menu = $("skillMenu");
     const willOpen = !menu.classList.contains("open");
-    $("settingsPopover").classList.remove("open");
+    closePopovers("skillMenu");
     menu.classList.toggle("open");
     if (willOpen) {
       $("skillSearchInput").value = "";
@@ -969,7 +1085,7 @@ function bindEvents() {
   });
 
   $("settingsToggleBtn").onclick = async () => {
-    $("skillMenu").classList.remove("open");
+    closePopovers("settingsPopover");
     const pop = $("settingsPopover");
     const willOpen = !pop.classList.contains("open");
     pop.classList.toggle("open");
@@ -998,8 +1114,7 @@ function bindEvents() {
   };
 
   $("permToggleBtn").onclick = () => {
-    $("settingsPopover").classList.remove("open");
-    $("skillMenu").classList.remove("open");
+    closePopovers("permMenu");
     $("permMenu").classList.toggle("open");
   };
 
@@ -1037,19 +1152,43 @@ function bindEvents() {
     await updateDefaults({ effort: e.target.value });
   };
 
-  $("modelSelect").onchange = async (e) => {
-    const model = e.target.value;
-    await updateDefaults({ model });
-    try {
-      const res = await app.callServerTool({
-        name: "app_probe_catalog",
-        arguments: { cwd: $("cwdInput").value.trim() || undefined, model },
-      });
-      if (res?.structuredContent) applyState(res.structuredContent);
-    } catch {
-      // ignore
+  $("modelSelectBtn").onclick = () => {
+    const menu = $("modelMenu");
+    const willOpen = !menu.classList.contains("open");
+    closePopovers("modelMenu");
+    menu.classList.toggle("open");
+    $("modelSelectBtn").setAttribute("aria-expanded", willOpen ? "true" : "false");
+    if (willOpen) {
+      modelFilterText = "";
+      $("modelSearchInput").value = "";
+      lastModelSig = "";
+      renderModelSelect();
+      const selectedEl = $("modelMenuList")?.querySelector(".model-option.selected");
+      selectedEl?.scrollIntoView({ block: "nearest" });
+      $("modelSearchInput").focus();
     }
   };
+
+  $("modelSearchInput").addEventListener("input", (e) => {
+    modelFilterText = e.target.value;
+    lastModelSig = "";
+    renderModelSelect();
+  });
+
+  document.addEventListener("click", (e) => {
+    const menu = $("modelMenu");
+    if (!menu?.classList.contains("open")) return;
+    if (menu.contains(e.target) || $("modelSelectBtn")?.contains(e.target)) return;
+    menu.classList.remove("open");
+    $("modelSelectBtn")?.setAttribute("aria-expanded", "false");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("modelMenu")?.classList.contains("open")) {
+      $("modelMenu").classList.remove("open");
+      $("modelSelectBtn")?.setAttribute("aria-expanded", "false");
+    }
+  });
 
   $("roleSelect").onchange = async (e) => {
     const role = e.target.value;
