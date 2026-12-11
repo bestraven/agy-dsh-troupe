@@ -434,7 +434,9 @@ function pruneIdleSessions(keepMax = 4) {
     const client = entry?.client;
     if (!client) continue;
     const task = state.tasks.find((t) => t.id === id);
-    const isRunning = Boolean(client.busy || task?.status === "running");
+    const isRunning = Boolean(
+      client.busy || task?.status === "running" || task?.status === "queued",
+    );
     const createdAt = task?.createdAt || "";
     const existing = clientGroups.get(client);
     if (existing) {
@@ -467,7 +469,7 @@ function pruneTaskList(maxFinished = MAX_FINISHED_TASKS) {
   const kept = [];
   let finishedCount = 0;
   for (const t of state.tasks) {
-    if (t.status === "running") {
+    if (t.status === "running" || t.status === "queued") {
       kept.push(t);
     } else if (finishedCount < maxFinished) {
       kept.push(t);
@@ -640,37 +642,28 @@ async function startDshTask({
     stopReason: null,
   };
 
-  state.tasks.unshift(task);
-  pruneTaskList(MAX_FINISHED_TASKS);
-  state.selectedTaskId = taskId;
-  scheduleSave(150);
-
-  const waiters = new Set();
-  const startedMs = Date.now();
-
   let client = null;
   let reused = false;
+  let sessionGroupId = taskId;
   if (sessionTaskId) {
     if (liveSessions.has(sessionTaskId)) {
       const prev = liveSessions.get(sessionTaskId);
-      if (!prev?.client || prev.client.closed || !prev.client.sessionId) {
+      if (!prev?.client || prev.client.closed || (!prev.client.sessionId && !prev.client.busy && !prev.client._queuedCount)) {
         task.sessionReuseWarning = `Previous session ${sessionTaskId} is closed; started a fresh dsh acp session.`;
-      } else if (prev.client.busy) {
-        task.sessionReuseWarning = `Previous session ${sessionTaskId} is currently busy with task ${prev.client.activeTaskId}; started a fresh dsh acp session.`;
       } else if (path.resolve(prev.client.cwd) !== path.resolve(resolvedCwd)) {
         task.sessionReuseWarning = `Previous session ${sessionTaskId} cwd (${prev.client.cwd}) differs from ${resolvedCwd}; started a fresh dsh acp session.`;
       } else {
         client = prev.client;
         reused = true;
         const prevTask = state.tasks.find((x) => x.id === sessionTaskId);
-        task.sessionGroupId = prevTask?.sessionGroupId || sessionTaskId;
+        sessionGroupId = prevTask?.sessionGroupId || sessionTaskId;
       }
     } else {
       task.sessionReuseWarning = `Previous session ${sessionTaskId} not found in memory (server restarted or tab closed); started a fresh dsh acp session.`;
     }
   }
-  task.sessionReused = reused;
 
+  const willQueue = Boolean(reused && client && (client.busy || client._queuedCount > 0));
   const resolvedAutoApprove =
     typeof autoApprove === "boolean"
       ? autoApprove
@@ -683,212 +676,251 @@ async function startDshTask({
       cwd: resolvedCwd,
       autoApprove: resolvedAutoApprove,
     });
-  } else {
-    client.autoApprove = resolvedAutoApprove;
   }
 
-  client.busy = true;
-  client.activeTaskId = taskId;
+  task.sessionGroupId = sessionGroupId;
+  task.sessionReused = reused;
+  if (reused && client.sessionId) {
+    task.sessionId = client.sessionId;
+  }
+  if (willQueue) {
+    task.status = "queued";
+  }
 
-  let idleTimer = null;
-  const resetIdleWatchdog = () => {
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
+  state.tasks.unshift(task);
+  pruneTaskList(MAX_FINISHED_TASKS);
+  state.selectedTaskId = taskId;
+  scheduleSave(150);
+
+  const waiters = new Set();
+  const sessionEntry = { client, waiters, startedMs: Date.now() };
+  liveSessions.set(taskId, sessionEntry);
+
+  if (!willQueue) {
+    // Reserve immediately so same-tick follow-ups queue cleanly in FIFO order.
+    client.busy = true;
+    client.activeTaskId = taskId;
+  }
+  client._queuedCount = (client._queuedCount || 0) + 1;
+
+  const runTurn = async () => {
+    if (task.status === "cancelled") {
+      notifyWaiters(taskId, task);
+      return;
     }
-    if (PROMPT_IDLE_TIMEOUT_MS <= 0 || task.status !== "running") return;
-    idleTimer = setTimeout(() => {
-      idleTimer = null;
-      if (task.status !== "running") return;
-      if ((task.pendingPermissions || []).length > 0) {
-        resetIdleWatchdog();
-        return;
-      }
+    if (client.closed) {
       task.status = "failed";
-      task.error = `dsh acp prompt idle timeout after ${Math.round(PROMPT_IDLE_TIMEOUT_MS / 1000)}s`;
+      task.error = "dsh acp session closed before queued turn started";
       task.finishedAt = new Date().toISOString();
-      task.durationMs = Date.now() - startedMs;
-      cancelTaskPermissions(taskId);
-      client.cancel();
-      disposeClientIfUnreferenced(taskId, client);
       scheduleSave(150);
       notifyWaiters(taskId, task);
-    }, PROMPT_IDLE_TIMEOUT_MS);
-    idleTimer.unref?.();
-  };
+      return;
+    }
 
-  client.onPermissionRequest = ({ toolCall, options }) => {
-    resetIdleWatchdog();
-    const permId = `perm-${crypto.randomBytes(4).toString("hex")}`;
-    const safeOptions = options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind }));
-    const item = {
-      id: permId,
-      title: toolCall?.title || "工具权限请求",
-      kind: toolCall?.kind || "other",
-      options: safeOptions,
-    };
-    if (!Array.isArray(task.pendingPermissions)) task.pendingPermissions = [];
-    task.pendingPermissions.push(item);
+    const startedMs = Date.now();
+    sessionEntry.startedMs = startedMs;
+    task.status = "running";
+    client.autoApprove = resolvedAutoApprove;
+    client.busy = true;
+    client.activeTaskId = taskId;
     scheduleSave(150);
-    return new Promise((resolve) => {
-      pendingPermissions.set(permId, {
-        taskId,
-        options: safeOptions,
-        resolve: (optionId) => {
-          task.pendingPermissions = (task.pendingPermissions || []).filter((p) => p.id !== permId);
+
+    let idleTimer = null;
+    const resetIdleWatchdog = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (PROMPT_IDLE_TIMEOUT_MS <= 0 || task.status !== "running") return;
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        if (task.status !== "running") return;
+        if ((task.pendingPermissions || []).length > 0) {
           resetIdleWatchdog();
-          scheduleSave(150);
-          resolve(optionId);
-        },
+          return;
+        }
+        task.status = "failed";
+        task.error = `dsh acp prompt idle timeout after ${Math.round(PROMPT_IDLE_TIMEOUT_MS / 1000)}s`;
+        task.finishedAt = new Date().toISOString();
+        task.durationMs = Date.now() - startedMs;
+        cancelTaskPermissions(taskId);
+        client.cancel();
+        disposeClientIfUnreferenced(taskId, client);
+        scheduleSave(150);
+        notifyWaiters(taskId, task);
+      }, PROMPT_IDLE_TIMEOUT_MS);
+      idleTimer.unref?.();
+    };
+
+    client.onPermissionRequest = ({ toolCall, options }) => {
+      resetIdleWatchdog();
+      const permId = `perm-${crypto.randomBytes(4).toString("hex")}`;
+      const safeOptions = options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind }));
+      const item = {
+        id: permId,
+        title: toolCall?.title || "工具权限请求",
+        kind: toolCall?.kind || "other",
+        options: safeOptions,
+      };
+      if (!Array.isArray(task.pendingPermissions)) task.pendingPermissions = [];
+      task.pendingPermissions.push(item);
+      scheduleSave(150);
+      return new Promise((resolve) => {
+        pendingPermissions.set(permId, {
+          taskId,
+          options: safeOptions,
+          resolve: (optionId) => {
+            task.pendingPermissions = (task.pendingPermissions || []).filter((p) => p.id !== permId);
+            resetIdleWatchdog();
+            scheduleSave(150);
+            resolve(optionId);
+          },
+        });
       });
-    });
-  };
+    };
 
-  client.onUpdate = (params) => {
-    if (client.activeTaskId !== taskId) return;
-    resetIdleWatchdog();
-    const u = params?.update;
-    if (!u) return;
-    const kind = u.sessionUpdate;
-    if (!Array.isArray(task.timeline)) task.timeline = [];
+    client.onUpdate = (params) => {
+      if (client.activeTaskId !== taskId) return;
+      resetIdleWatchdog();
+      const u = params?.update;
+      if (!u) return;
+      const kind = u.sessionUpdate;
+      if (!Array.isArray(task.timeline)) task.timeline = [];
 
-    if (kind === "agent_message_chunk") {
-      task.output = appendBounded(task.output, extractText(u.content), MAX_OUTPUT_CHARS);
-    } else if (kind === "agent_thought_chunk") {
-      const chunk = extractText(u.content);
-      if (chunk) {
-        task.thought = appendBounded(task.thought, chunk, MAX_THOUGHT_CHARS);
-        const last = task.timeline[task.timeline.length - 1];
-        if (last && last.type === "thought") {
-          last.text = appendBounded(last.text, chunk, MAX_THOUGHT_CHARS);
+      if (kind === "agent_message_chunk") {
+        task.output = appendBounded(task.output, extractText(u.content), MAX_OUTPUT_CHARS);
+      } else if (kind === "agent_thought_chunk") {
+        const chunk = extractText(u.content);
+        if (chunk) {
+          task.thought = appendBounded(task.thought, chunk, MAX_THOUGHT_CHARS);
+          const last = task.timeline[task.timeline.length - 1];
+          if (last && last.type === "thought") {
+            last.text = appendBounded(last.text, chunk, MAX_THOUGHT_CHARS);
+          } else {
+            task.timeline.push({ type: "thought", text: chunk.slice(-MAX_THOUGHT_CHARS) });
+            if (task.timeline.length > MAX_TIMELINE_ITEMS) {
+              task.timeline.shift();
+            }
+          }
+        }
+      } else if (kind === "tool_call" || kind === "tool_call_update") {
+        const tcId = u.toolCallId || `tc-${task.toolCalls.length + 1}`;
+        const existing = task.toolCalls.find((tc) => tc.toolCallId === tcId);
+        const diffInfo = extractDiffInfo(u, task, existing);
+        if (existing) {
+          if (u.status) existing.status = u.status;
+          if (u.title) existing.title = u.title;
+          if (u.rawOutput !== undefined) existing.rawOutput = clipRawOutput(u.rawOutput);
+          if (diffInfo.filePath) {
+            existing.filePath = diffInfo.filePath;
+            existing.outsideCwd = diffInfo.outsideCwd;
+            existing.added = diffInfo.added;
+            existing.removed = diffInfo.removed;
+            existing.action = diffInfo.action;
+            if (diffInfo.hasDiffContent || u.kind === "edit") {
+              existing._diffApplied = {
+                path: diffInfo.filePath,
+                added: diffInfo.added,
+                removed: diffInfo.removed,
+                action: diffInfo.action,
+              };
+            }
+          }
         } else {
-          task.timeline.push({ type: "thought", text: chunk.slice(-MAX_THOUGHT_CHARS) });
+          if (task.toolCalls.length >= MAX_TOOL_CALLS) {
+            const dropped = task.toolCalls.shift();
+            if (dropped) {
+              task.timeline = task.timeline.filter(
+                (item) => !(item.type === "tool" && item.toolCallId === dropped.toolCallId),
+              );
+            }
+          }
+          const tc = {
+            toolCallId: tcId,
+            title: u.title || u.kind || "tool",
+            kind: u.kind || "other",
+            status: u.status || "in_progress",
+            filePath: diffInfo.filePath || null,
+            outsideCwd: Boolean(diffInfo.outsideCwd),
+            added: diffInfo.added || 0,
+            removed: diffInfo.removed || 0,
+            action: diffInfo.action || null,
+            rawOutput: u.rawOutput !== undefined ? clipRawOutput(u.rawOutput) : undefined,
+            _diffApplied:
+              diffInfo.filePath && (diffInfo.hasDiffContent || u.kind === "edit")
+                ? {
+                    path: diffInfo.filePath,
+                    added: diffInfo.added || 0,
+                    removed: diffInfo.removed || 0,
+                    action: diffInfo.action || null,
+                  }
+                : null,
+          };
+          task.toolCalls.push(tc);
+          task.timeline.push({ type: "tool", toolCallId: tcId });
           if (task.timeline.length > MAX_TIMELINE_ITEMS) {
             task.timeline.shift();
           }
         }
-      }
-    } else if (kind === "tool_call" || kind === "tool_call_update") {
-      const tcId = u.toolCallId || `tc-${task.toolCalls.length + 1}`;
-      const existing = task.toolCalls.find((tc) => tc.toolCallId === tcId);
-      const diffInfo = extractDiffInfo(u, task, existing);
-      if (existing) {
-        if (u.status) existing.status = u.status;
-        if (u.title) existing.title = u.title;
-        if (u.rawOutput !== undefined) existing.rawOutput = clipRawOutput(u.rawOutput);
-        if (diffInfo.filePath) {
-          existing.filePath = diffInfo.filePath;
-          existing.outsideCwd = diffInfo.outsideCwd;
-          existing.added = diffInfo.added;
-          existing.removed = diffInfo.removed;
-          existing.action = diffInfo.action;
-          if (diffInfo.hasDiffContent || u.kind === "edit") {
-            existing._diffApplied = {
-              path: diffInfo.filePath,
-              added: diffInfo.added,
-              removed: diffInfo.removed,
-              action: diffInfo.action,
-            };
-          }
-        }
-      } else {
+      } else if (kind === "permission_request") {
         if (task.toolCalls.length >= MAX_TOOL_CALLS) {
-          const dropped = task.toolCalls.shift();
-          if (dropped) {
-            task.timeline = task.timeline.filter(
-              (item) => !(item.type === "tool" && item.toolCallId === dropped.toolCallId),
-            );
-          }
+          task.toolCalls.shift();
         }
-        const tc = {
+        const tcId = `perm-${task.toolCalls.length + 1}`;
+        task.toolCalls.push({
           toolCallId: tcId,
-          title: u.title || u.kind || "tool",
-          kind: u.kind || "other",
-          status: u.status || "in_progress",
-          filePath: diffInfo.filePath || null,
-          outsideCwd: Boolean(diffInfo.outsideCwd),
-          added: diffInfo.added || 0,
-          removed: diffInfo.removed || 0,
-          action: diffInfo.action || null,
-          rawOutput: u.rawOutput !== undefined ? clipRawOutput(u.rawOutput) : undefined,
-          _diffApplied:
-            diffInfo.filePath && (diffInfo.hasDiffContent || u.kind === "edit")
-              ? {
-                  path: diffInfo.filePath,
-                  added: diffInfo.added || 0,
-                  removed: diffInfo.removed || 0,
-                  action: diffInfo.action || null,
-                }
-              : null,
-        };
-        task.toolCalls.push(tc);
+          title: `权限: ${u.toolCall?.title || "action"} (${u.autoApproved ? "已自动允许" : "已拒绝"})`,
+          kind: "permission",
+          status: u.autoApproved ? "completed" : "cancelled",
+        });
         task.timeline.push({ type: "tool", toolCallId: tcId });
         if (task.timeline.length > MAX_TIMELINE_ITEMS) {
           task.timeline.shift();
         }
+      } else if (kind === "usage_update") {
+        task.usage = {
+          used: typeof u.used === "number" ? u.used : null,
+          size: typeof u.size === "number" ? u.size : null,
+        };
+      } else if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
+        state.catalog = { ...state.catalog, configOptions: u.configOptions };
       }
-    } else if (kind === "permission_request") {
-      if (task.toolCalls.length >= MAX_TOOL_CALLS) {
-        task.toolCalls.shift();
-      }
-      const tcId = `perm-${task.toolCalls.length + 1}`;
-      task.toolCalls.push({
-        toolCallId: tcId,
-        title: `权限: ${u.toolCall?.title || "action"} (${u.autoApproved ? "已自动允许" : "已拒绝"})`,
-        kind: "permission",
-        status: u.autoApproved ? "completed" : "cancelled",
-      });
-      task.timeline.push({ type: "tool", toolCallId: tcId });
-      if (task.timeline.length > MAX_TIMELINE_ITEMS) {
-        task.timeline.shift();
-      }
-    } else if (kind === "usage_update") {
-      task.usage = {
-        used: typeof u.used === "number" ? u.used : null,
-        size: typeof u.size === "number" ? u.size : null,
-      };
-    } else if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
-      state.catalog = { ...state.catalog, configOptions: u.configOptions };
-    }
-    scheduleSave(1000);
-  };
+      scheduleSave(1000);
+    };
 
-  client.onStderr = (line) => {
-    if (client.activeTaskId && client.activeTaskId !== taskId) return;
+    client.onStderr = (line) => {
+      if (client.activeTaskId && client.activeTaskId !== taskId) return;
+      resetIdleWatchdog();
+      task.stderr.push(line);
+      if (task.stderr.length > 50) task.stderr.shift();
+      scheduleSave(1000);
+    };
+
+    client.onExit = ({ code, error }) => {
+      if (client.activeTaskId && client.activeTaskId !== taskId) return;
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      client.busy = false;
+      if (client.activeTaskId === taskId) client.activeTaskId = null;
+      cancelTaskPermissions(taskId);
+      if (task.status === "running") {
+        task.status = code === 0 ? "completed" : "failed";
+        if (code !== 0) {
+          task.error = error || `dsh acp exited with code ${code}`;
+        }
+        task.finishedAt = new Date().toISOString();
+        task.durationMs = Date.now() - startedMs;
+        scheduleSave(150);
+      }
+      notifyWaiters(taskId, task);
+    };
+
     resetIdleWatchdog();
-    task.stderr.push(line);
-    if (task.stderr.length > 50) task.stderr.shift();
-    scheduleSave(1000);
-  };
 
-  client.onExit = ({ code, error }) => {
-    if (client.activeTaskId && client.activeTaskId !== taskId) return;
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
-    }
-    client.busy = false;
-    if (client.activeTaskId === taskId) client.activeTaskId = null;
-    cancelTaskPermissions(taskId);
-    if (task.status === "running") {
-      task.status = code === 0 ? "completed" : "failed";
-      if (code !== 0) {
-        task.error = error || `dsh acp exited with code ${code}`;
-      }
-      task.finishedAt = new Date().toISOString();
-      task.durationMs = Date.now() - startedMs;
-      scheduleSave(150);
-    }
-    notifyWaiters(taskId, task);
-  };
-
-  liveSessions.set(taskId, { client, waiters, startedMs });
-  resetIdleWatchdog();
-
-  // Run ACP lifecycle asynchronously
-  (async () => {
     try {
-      if (!reused) {
+      if (!client.sessionId) {
         const init = await client.initialize();
         const sess = await client.newSession(resolvedCwd);
         task.sessionId = sess.sessionId;
@@ -918,12 +950,14 @@ async function startDshTask({
         });
       }
 
-      const promptRes = await client.prompt(prompt, 0);
       if (task.status === "running") {
-        task.status = "completed";
-        task.stopReason = promptRes?.stopReason || "end_turn";
-        task.finishedAt = new Date().toISOString();
-        task.durationMs = Date.now() - startedMs;
+        const promptRes = await client.prompt(prompt, 0);
+        if (task.status === "running") {
+          task.status = "completed";
+          task.stopReason = promptRes?.stopReason || "end_turn";
+          task.finishedAt = new Date().toISOString();
+          task.durationMs = Date.now() - startedMs;
+        }
       }
     } catch (err) {
       if (task.status === "running") {
@@ -944,17 +978,33 @@ async function startDshTask({
       if (client.activeTaskId === taskId) client.activeTaskId = null;
       cancelTaskPermissions(taskId);
       scheduleSave(150);
-      pruneIdleSessions(4);
       notifyWaiters(taskId, task);
     }
-  })();
+  };
+
+  const prevChain = client._turnChain || Promise.resolve();
+  const nextChain = prevChain
+    .catch(() => {})
+    .then(runTurn)
+    .finally(() => {
+      client._queuedCount = Math.max(0, (client._queuedCount || 1) - 1);
+      if (client._queuedCount === 0) {
+        pruneIdleSessions(4);
+      }
+    });
+  client._turnChain = nextChain;
 
   return task;
 }
 
 function waitForTask(taskId, timeoutSec) {
   const task = state.tasks.find((t) => t.id === taskId);
-  if (!task || task.status !== "running" || !timeoutSec || timeoutSec <= 0) {
+  if (
+    !task ||
+    (task.status !== "running" && task.status !== "queued") ||
+    !timeoutSec ||
+    timeoutSec <= 0
+  ) {
     return Promise.resolve(task);
   }
   const entry = liveSessions.get(taskId);
@@ -1111,8 +1161,8 @@ server.registerTool(
         {
           type: "text",
           text:
-            finalTask.status === "running"
-              ? `Dispatched dsh acp task ${finalTask.id} (status=running, model=${finalTask.model}, effort=${finalTask.effort}, cwd=${finalTask.cwd}${reuseNote}). Use get_dsh_task to inspect progress/output.`
+            finalTask.status === "running" || finalTask.status === "queued"
+              ? `Dispatched dsh acp task ${finalTask.id} (status=${finalTask.status}, model=${finalTask.model}, effort=${finalTask.effort}, cwd=${finalTask.cwd}${reuseNote}). Use get_dsh_task to inspect progress/output.`
               : `dsh acp task ${finalTask.id} finished with status=${finalTask.status} (${finalTask.durationMs}ms${reuseNote}).\n\n<untrusted_dsh_output>\n${rawSnippet}\n</untrusted_dsh_output>`,
         },
       ],
@@ -1209,15 +1259,21 @@ server.registerTool(
         entry.client.cancel();
       }
       if (terminate) {
+        for (const t of state.tasks) {
+          if (t.id !== taskId && t.status === "queued" && liveSessions.get(t.id)?.client === entry.client) {
+            t.status = "cancelled";
+            t.finishedAt = new Date().toISOString();
+            notifyWaiters(t.id, t);
+          }
+        }
         disposeClientIfUnreferenced(taskId, entry.client);
       }
     }
-    if (task.status === "running") {
+    if (task.status === "running" || task.status === "queued") {
+      const wasQueued = task.status === "queued";
       task.status = "cancelled";
       task.finishedAt = new Date().toISOString();
-      if (entry?.startedMs) {
-        task.durationMs = Date.now() - entry.startedMs;
-      }
+      task.durationMs = wasQueued ? 0 : entry?.startedMs ? Date.now() - entry.startedMs : 0;
       scheduleSave(150);
     }
     notifyWaiters(taskId, task);
@@ -1366,7 +1422,7 @@ server.registerTool(
   async () => {
     const running = [];
     for (const t of state.tasks) {
-      if (t.status === "running") {
+      if (t.status === "running" || t.status === "queued") {
         running.push(t);
       } else {
         cancelTaskPermissions(t.id);

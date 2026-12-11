@@ -151,12 +151,17 @@ function groupTasksBySession(tasks) {
     }
     g.turnsNewestFirst.push(t);
   }
-  return Array.from(groups.values()).map((g) => ({
-    groupId: g.groupId,
-    latest: g.turnsNewestFirst[0],
-    first: g.turnsNewestFirst[g.turnsNewestFirst.length - 1],
-    turnCount: g.turnsNewestFirst.length,
-  }));
+  return Array.from(groups.values()).map((g) => {
+    const runningTurn = g.turnsNewestFirst.find((x) => x.status === "running");
+    const queuedTurn = g.turnsNewestFirst.find((x) => x.status === "queued");
+    return {
+      groupId: g.groupId,
+      latest: g.turnsNewestFirst[0],
+      first: g.turnsNewestFirst[g.turnsNewestFirst.length - 1],
+      pillStatus: (runningTurn || queuedTurn || g.turnsNewestFirst[0]).status,
+      turnCount: g.turnsNewestFirst.length,
+    };
+  });
 }
 
 function renderWorkerPills() {
@@ -173,12 +178,12 @@ function renderWorkerPills() {
     : null;
 
   container.innerHTML = sessions
-    .map(({ groupId, latest, first, turnCount }) => {
+    .map(({ groupId, latest, first, pillStatus, turnCount }) => {
       const isActive = !composingNew && (activeGroupId === groupId || latest.id === state.selectedTaskId);
       const label = first.role && first.role !== "custom" ? `${first.role} · ${first.title}` : first.title;
       return `
         <div class="worker-pill ${isActive ? "active" : ""}" data-task-id="${escapeHtml(latest.id)}" title="${escapeHtml(first.title)}">
-          <span class="dot dot-${escapeHtml(latest.status)}"></span>
+          <span class="dot dot-${escapeHtml(pillStatus)}"></span>
           <span class="pill-label">${escapeHtml(label)}</span>
           ${turnCount > 1 ? `<span class="pill-count">${turnCount}</span>` : ""}
           <button type="button" class="pill-close" data-close-task="${escapeHtml(latest.id)}" title="关闭会话">×</button>
@@ -337,11 +342,13 @@ function renderTurnBlock(turn, turnIdx, totalTurns) {
   const workLabel =
     turn.status === "running"
       ? "正在工作..."
-      : turn.status === "completed"
-        ? "已完成"
-        : turn.status === "cancelled"
-          ? "已取消"
-          : "执行失败";
+      : turn.status === "queued"
+        ? "排队中（等待上一轮完成）..."
+        : turn.status === "completed"
+          ? "已完成"
+          : turn.status === "cancelled"
+            ? "已取消"
+            : "执行失败";
 
   const promptPreview = (turn.prompt || "").trim().replace(/\s+/g, " ").slice(0, 60);
   const promptTitle =
@@ -367,7 +374,10 @@ function renderTurnBlock(turn, turnIdx, totalTurns) {
             <span class="dot dot-${escapeHtml(turn.status)}"></span>
             <span>${escapeHtml(workLabel)}</span>
           </div>
-          <span>${escapeHtml(elapsed)} ›</span>
+          <span style="display:inline-flex;align-items:center;gap:6px">
+            ${turn.status === "queued" ? `<button type="button" class="chip-btn" data-cancel-queued="${escapeHtml(turn.id)}">取消排队</button>` : ""}
+            <span>${turn.status === "queued" ? "队列中" : `${escapeHtml(elapsed)} ›`}</span>
+          </span>
         </div>
 
         ${timelineHtml}
@@ -377,7 +387,7 @@ function renderTurnBlock(turn, turnIdx, totalTurns) {
         ${
           turn.output
             ? `<div class="output-block md-body">${renderMarkdown(turn.output)}</div>`
-            : turn.status === "running"
+            : turn.status === "running" || turn.status === "queued"
               ? ""
               : `<div class="output-block" style="opacity:0.5">(无文本输出)</div>`
         }
@@ -440,7 +450,7 @@ function renderStream() {
     ${turnsHtml}
 
     ${
-      t.status !== "running" && (canMsg || canCtx)
+      t.status !== "running" && t.status !== "queued" && (canMsg || canCtx)
         ? `<div class="collab-bar">
              ${canMsg ? `<button type="button" id="sendReviewBtn" class="chip-btn">回传 Antigravity 审查</button>` : ""}
              ${canCtx ? `<button type="button" id="attachCtxBtn" class="chip-btn">附加到下条消息</button>` : ""}
@@ -448,7 +458,7 @@ function renderStream() {
         : ""
     }
     ${
-      t.status !== "running" && canMsg && reviewDraftTaskId === t.id
+      t.status !== "running" && t.status !== "queued" && canMsg && reviewDraftTaskId === t.id
         ? `<div class="review-draft-box">
              <div class="review-draft-label">预览并可修改回传提示词（确认后发送至当前主对话）：</div>
              <textarea id="reviewDraftInput" class="review-draft-textarea" rows="3"></textarea>
@@ -469,9 +479,29 @@ function renderStream() {
       }
     });
   }
-  if (wasNearBottom && t.status === "running") {
+  if (wasNearBottom && (t.status === "running" || t.status === "queued")) {
     stream.scrollTop = stream.scrollHeight;
   }
+
+  stream.querySelectorAll("[data-cancel-queued]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const qid = btn.getAttribute("data-cancel-queued");
+      if (!qid) return;
+      btn.disabled = true;
+      try {
+        const res = await app.callServerTool({
+          name: "cancel_dsh_task",
+          arguments: { taskId: qid },
+        });
+        if (res?.structuredContent) applyState(res.structuredContent);
+      } catch (err) {
+        uiErrorMsg = `取消排队失败：${err?.message || err}`;
+        renderStream();
+      }
+    };
+  });
 
   stream.querySelectorAll("[data-open-file]").forEach((el) => {
     el.onclick = (e) => {
@@ -775,13 +805,26 @@ function renderModelSelect() {
 
 function renderComposer() {
   const t = composingNew ? null : state.activeTask;
-  const isRunning = t?.status === "running";
+  const sessionTurns = composingNew
+    ? []
+    : Array.isArray(state.sessionTurns) && state.sessionTurns.length
+      ? state.sessionTurns
+      : t
+        ? [t]
+        : [];
+  const runningTurn = sessionTurns.find((x) => x.status === "running") || null;
+  const queuedCount = sessionTurns.filter((x) => x.status === "queued").length;
 
   const strip = $("statusStrip");
-  if (isRunning) {
+  if (runningTurn) {
     strip.innerHTML = `
-      <span class="status-running">✦ 运行中...</span>
-      <span>${escapeHtml(formatElapsed(t))}</span>
+      <span class="status-running">✦ 运行中...${queuedCount > 0 ? `（另有 ${queuedCount} 条排队中）` : ""}</span>
+      <span>${escapeHtml(formatElapsed(runningTurn))}</span>
+    `;
+  } else if (queuedCount > 0) {
+    strip.innerHTML = `
+      <span class="status-running">✦ 排队等待执行（${queuedCount} 条）...</span>
+      <span></span>
     `;
   } else if (t) {
     strip.innerHTML = `
@@ -849,20 +892,25 @@ function renderComposer() {
     </svg>
   `;
 
-  const btn = $("sendOrStopBtn");
-  btn.disabled = isSubmitting;
-  if (isRunning) {
-    btn.className = "send-btn stop";
-    btn.textContent = "■";
-    btn.title = "停止任务";
-  } else {
-    btn.className = "send-btn";
-    btn.textContent = "↑";
-    btn.title = t?.sessionId ? "继续当前会话" : "发送任务";
+  const stopBtn = $("stopTaskBtn");
+  if (stopBtn) {
+    stopBtn.style.display = runningTurn ? "inline-flex" : "none";
+    stopBtn.disabled = isSubmitting;
   }
 
-  $("promptInput").placeholder =
-    !composingNew && t?.sessionId
+  const btn = $("sendOrStopBtn");
+  btn.disabled = isSubmitting;
+  btn.className = "send-btn";
+  btn.textContent = "↑";
+  btn.title = runningTurn
+    ? "加入队列（当前轮完成后自动执行）"
+    : t?.sessionId
+      ? "继续当前会话"
+      : "发送任务";
+
+  $("promptInput").placeholder = !composingNew && runningTurn
+    ? "继续输入指令加入队列（当前轮完成后自动执行，Enter 发送）"
+    : !composingNew && t?.sessionId
       ? "继续聊一聊... (复用当前 dsh 会话)"
       : "下发新任务给 dsh acp... (Enter 发送)";
 }
@@ -883,8 +931,10 @@ function stopPolling() {
 }
 
 function getPollDelayMs() {
-  const hasRunning = (state.tasks || []).some((t) => t.status === "running");
-  return hasRunning ? 1000 : 2500;
+  const hasActive = (state.tasks || []).some(
+    (t) => t.status === "running" || t.status === "queued",
+  );
+  return hasActive ? 1000 : 2500;
 }
 
 function scheduleNextPoll(delayMs = getPollDelayMs()) {
@@ -982,34 +1032,44 @@ async function updateDefaults(patch) {
   }
 }
 
+async function stopRunningTask() {
+  if (isSubmitting) return;
+  const sessionTurns = composingNew
+    ? []
+    : Array.isArray(state.sessionTurns) && state.sessionTurns.length
+      ? state.sessionTurns
+      : state.activeTask
+        ? [state.activeTask]
+        : [];
+  const runningTurn = sessionTurns.find((x) => x.status === "running");
+  if (!runningTurn) return;
+
+  isSubmitting = true;
+  renderComposer();
+  try {
+    const res = await app.callServerTool({
+      name: "cancel_dsh_task",
+      arguments: { taskId: runningTurn.id },
+    });
+    if (res?.isError) {
+      uiErrorMsg = res?.content?.[0]?.text || "停止任务失败";
+      renderStream();
+    } else if (res?.structuredContent) {
+      uiErrorMsg = "";
+      applyState(res.structuredContent);
+    }
+  } catch (err) {
+    uiErrorMsg = `停止任务失败：${err?.message || err}`;
+    renderStream();
+  } finally {
+    isSubmitting = false;
+    renderComposer();
+  }
+}
+
 async function submitPrompt() {
   if (isSubmitting) return;
   const t = composingNew ? null : state.activeTask;
-  if (t?.status === "running") {
-    isSubmitting = true;
-    renderComposer();
-    try {
-      const res = await app.callServerTool({
-        name: "cancel_dsh_task",
-        arguments: { taskId: t.id },
-      });
-      if (res?.isError) {
-        uiErrorMsg = res?.content?.[0]?.text || "停止任务失败";
-        renderStream();
-      } else if (res?.structuredContent) {
-        uiErrorMsg = "";
-        applyState(res.structuredContent);
-      }
-    } catch (err) {
-      uiErrorMsg = `停止任务失败：${err?.message || err}`;
-      renderStream();
-    } finally {
-      isSubmitting = false;
-      renderComposer();
-    }
-    return;
-  }
-
   const input = $("promptInput");
   const rawPrompt = input.value.trim();
   if (!rawPrompt) return;
@@ -1018,7 +1078,10 @@ async function submitPrompt() {
     ? `[请先阅读并遵循以下 Skill]\n${selectedSkills.map((s) => `- /${s.name}: ${s.path}`).join("\n")}\n\n`
     : "";
   const prompt = `${skillPrefix}${rawPrompt}`;
-  const reuseSessionId = !composingNew && t?.sessionId ? t.id : undefined;
+  const reuseSessionId =
+    !composingNew && t && (t.sessionId || t.status === "running" || t.status === "queued")
+      ? t.id
+      : undefined;
   const dispatchCwd = reuseSessionId && t?.cwd ? t.cwd : ($("cwdInput").value.trim() || undefined);
 
   isSubmitting = true;
@@ -1306,6 +1369,7 @@ function bindEvents() {
     }
   };
 
+  if ($("stopTaskBtn")) $("stopTaskBtn").onclick = stopRunningTask;
   $("sendOrStopBtn").onclick = submitPrompt;
 
   $("promptInput").addEventListener("input", (e) => {

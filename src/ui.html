@@ -130,6 +130,7 @@
       background: #9aa0a6;
     }
     .dot-running, .dot-in_progress { background: #60a5fa; animation: pulse 1.4s infinite; }
+    .dot-queued { background: #a78bfa; animation: pulse 1.8s infinite; }
     .dot-completed { background: #34d399; }
     .dot-failed { background: #f87171; }
     .dot-cancelled { background: #fbbf24; }
@@ -1061,6 +1062,7 @@
             </button>
             <span style="color:var(--color-text-tertiary,#666)">·</span>
             <select id="effortSelect" class="inline-select" style="max-width:88px" title="选择思考强度"></select>
+            <button type="button" id="stopTaskBtn" class="send-btn stop" title="停止当前运行中的任务" style="display:none">■</button>
             <button type="button" id="sendOrStopBtn" class="send-btn" title="发送">↑</button>
           </div>
         </div>
