@@ -37,6 +37,7 @@ let state = {
   selectedTaskId: null,
   tasks: [],
   activeTask: null,
+  sessionTurns: [],
 };
 
 let hostCaps = {};
@@ -139,6 +140,25 @@ function formatElapsed(task) {
   return "";
 }
 
+function groupTasksBySession(tasks) {
+  const groups = new Map();
+  for (const t of tasks || []) {
+    const groupId = t.sessionGroupId || t.id;
+    let g = groups.get(groupId);
+    if (!g) {
+      g = { groupId, turnsNewestFirst: [] };
+      groups.set(groupId, g);
+    }
+    g.turnsNewestFirst.push(t);
+  }
+  return Array.from(groups.values()).map((g) => ({
+    groupId: g.groupId,
+    latest: g.turnsNewestFirst[0],
+    first: g.turnsNewestFirst[g.turnsNewestFirst.length - 1],
+    turnCount: g.turnsNewestFirst.length,
+  }));
+}
+
 function renderWorkerPills() {
   const container = $("workerPills");
   const tasks = state.tasks || [];
@@ -147,15 +167,21 @@ function renderWorkerPills() {
     return;
   }
 
-  container.innerHTML = tasks
-    .map((t) => {
-      const isActive = !composingNew && t.id === state.selectedTaskId;
-      const label = t.role && t.role !== "custom" ? `${t.role} · ${t.title}` : t.title;
+  const sessions = groupTasksBySession(tasks);
+  const activeGroupId = state.activeTask
+    ? state.activeTask.sessionGroupId || state.activeTask.id
+    : null;
+
+  container.innerHTML = sessions
+    .map(({ groupId, latest, first, turnCount }) => {
+      const isActive = !composingNew && (activeGroupId === groupId || latest.id === state.selectedTaskId);
+      const label = first.role && first.role !== "custom" ? `${first.role} · ${first.title}` : first.title;
       return `
-        <div class="worker-pill ${isActive ? "active" : ""}" data-task-id="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">
-          <span class="dot dot-${escapeHtml(t.status)}"></span>
+        <div class="worker-pill ${isActive ? "active" : ""}" data-task-id="${escapeHtml(latest.id)}" title="${escapeHtml(first.title)}">
+          <span class="dot dot-${escapeHtml(latest.status)}"></span>
           <span class="pill-label">${escapeHtml(label)}</span>
-          <button type="button" class="pill-close" data-close-task="${escapeHtml(t.id)}" title="关闭会话">×</button>
+          ${turnCount > 1 ? `<span class="pill-count">${turnCount}</span>` : ""}
+          <button type="button" class="pill-close" data-close-task="${escapeHtml(latest.id)}" title="关闭会话">×</button>
         </div>
       `;
     })
@@ -188,7 +214,7 @@ function renderWorkerPills() {
       try {
         const res = await app.callServerTool({
           name: "app_close_task",
-          arguments: { taskId: id },
+          arguments: { taskId: id, closeSession: true },
         });
         if (res?.structuredContent) applyState(res.structuredContent);
       } catch {
@@ -198,44 +224,14 @@ function renderWorkerPills() {
   });
 }
 
-function renderStream() {
-  const stream = $("stream");
-  const openKeys = new Set(
-    Array.from(stream.querySelectorAll("details[open][data-key]")).map((el) =>
-      el.getAttribute("data-key"),
-    ),
-  );
-  const wasNearBottom =
-    stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
-
-  const t = composingNew ? null : state.activeTask;
-  if (!t) {
-    stream.innerHTML = `
-      ${uiErrorMsg ? `<div class="err-banner">${escapeHtml(uiErrorMsg)}</div>` : ""}
-      <div class="empty-state">
-        在下方输入指令并选择模型与思考强度，即可通过 <b>dsh acp</b> 启动协同任务；或由主对话中的 Antigravity 直接派发任务。
-      </div>
-    `;
-    return;
-  }
-
-  if (
-    document.activeElement?.id === "reviewDraftInput" &&
-    t.status !== "running" &&
-    reviewDraftTaskId === t.id
-  ) {
-    return;
-  }
-
-  const canMsg = Boolean(hostCaps?.message);
-  const canCtx = Boolean(hostCaps?.updateModelContext);
-  const elapsed = formatElapsed(t);
-
-  const timeline = Array.isArray(t.timeline) && t.timeline.length
-    ? t.timeline
+function renderTurnBlock(turn, turnIdx, totalTurns) {
+  const elapsed = formatElapsed(turn);
+  const keyPrefix = escapeHtml(turn.id);
+  const timeline = Array.isArray(turn.timeline) && turn.timeline.length
+    ? turn.timeline
     : [
-        ...(t.thought ? [{ type: "thought", text: t.thought }] : []),
-        ...(t.toolCalls || []).map((tc) => ({ type: "tool", toolCallId: tc.toolCallId })),
+        ...(turn.thought ? [{ type: "thought", text: turn.thought }] : []),
+        ...(turn.toolCalls || []).map((tc) => ({ type: "tool", toolCallId: tc.toolCallId })),
       ];
 
   const timelineHtml = timeline
@@ -243,7 +239,7 @@ function renderStream() {
       if (item.type === "thought") {
         const preview = (item.text || "").trim().split("\n").slice(-1)[0].slice(0, 100);
         return `
-          <details class="thought-details" data-key="thought-${idx}">
+          <details class="thought-details" data-key="${keyPrefix}-thought-${idx}">
             <summary>
               <span>✧</span>
               <span class="step-text">${escapeHtml(preview || "思考过程")}</span>
@@ -253,7 +249,7 @@ function renderStream() {
           </details>
         `;
       }
-      const tc = (t.toolCalls || []).find((x) => x.toolCallId === item.toolCallId);
+      const tc = (turn.toolCalls || []).find((x) => x.toolCallId === item.toolCallId);
       if (!tc) return "";
       const mark = tc.status === "completed" ? "✓" : tc.status === "cancelled" ? "✕" : "⋯";
       const rawOut =
@@ -276,7 +272,7 @@ function renderStream() {
       if (tc.filePath) {
         const fname = tc.filePath.split("/").pop() || tc.filePath;
         return `
-          <details class="step-details" data-key="tc-${escapeHtml(tc.toolCallId)}">
+          <details class="step-details" data-key="${keyPrefix}-tc-${escapeHtml(tc.toolCallId)}">
             <summary class="step-row">
               <span>${mark}</span>
               <span>${escapeHtml(tc.action || "编辑")}</span>
@@ -292,7 +288,7 @@ function renderStream() {
         `;
       }
       return `
-        <details class="step-details" data-key="tc-${escapeHtml(tc.toolCallId)}">
+        <details class="step-details" data-key="${keyPrefix}-tc-${escapeHtml(tc.toolCallId)}">
           <summary class="step-row" title="${escapeHtml(tc.title)} (${escapeHtml(tc.status)})">
             <span>${mark}</span>
             <span class="step-text">调用 ${escapeHtml(tc.title)}</span>
@@ -305,11 +301,11 @@ function renderStream() {
     .join("");
 
   const filesHtml =
-    Array.isArray(t.files) && t.files.length
+    Array.isArray(turn.files) && turn.files.length
       ? `<div class="files-section">
-           <div class="files-label">本条消息生成/修改的文件</div>
+           <div class="files-label">本轮生成/修改的文件</div>
            <div class="files-row">
-             ${t.files
+             ${turn.files
                .map(
                  (f) =>
                    `<button type="button" class="file-pill" data-open-file="${escapeHtml(f.path)}" title="${escapeHtml(f.path)}">▤ ${escapeHtml(f.name)}${f.outsideCwd ? " ⚠" : ""}</button>`,
@@ -319,7 +315,7 @@ function renderStream() {
          </div>`
       : "";
 
-  const permHtml = (t.pendingPermissions || [])
+  const permHtml = (turn.pendingPermissions || [])
     .map(
       (p) => `
       <div class="perm-card">
@@ -339,51 +335,109 @@ function renderStream() {
     .join("");
 
   const workLabel =
-    t.status === "running"
+    turn.status === "running"
       ? "正在工作..."
-      : t.status === "completed"
+      : turn.status === "completed"
         ? "已完成"
-        : t.status === "cancelled"
+        : turn.status === "cancelled"
           ? "已取消"
           : "执行失败";
+
+  const promptPreview = (turn.prompt || "").trim().replace(/\s+/g, " ").slice(0, 60);
+  const promptTitle =
+    totalTurns > 1
+      ? `第 ${turnIdx + 1} 轮指令：${promptPreview || "..."}`
+      : "来自 Lead / 用户的指令";
+
+  return `
+    <div class="turn-block ${turnIdx > 0 ? "turn-divider" : ""}">
+      <details class="lead-card" data-key="${keyPrefix}-lead-msg">
+        <summary>
+          <span class="step-text">▤ ${escapeHtml(promptTitle)}</span>
+          <span style="opacity:0.6">›</span>
+        </summary>
+        <div class="lead-card-body md-body md-compact">${renderMarkdown(turn.prompt)}</div>
+      </details>
+
+      ${turn.sessionReuseWarning ? `<div class="err-banner" style="opacity:0.85">${escapeHtml(turn.sessionReuseWarning)}</div>` : ""}
+
+      <div class="work-section">
+        <div class="work-header">
+          <div class="work-header-left">
+            <span class="dot dot-${escapeHtml(turn.status)}"></span>
+            <span>${escapeHtml(workLabel)}</span>
+          </div>
+          <span>${escapeHtml(elapsed)} ›</span>
+        </div>
+
+        ${timelineHtml}
+        ${permHtml}
+        ${turn.error ? `<div class="err-banner">${escapeHtml(turn.error)}</div>` : ""}
+
+        ${
+          turn.output
+            ? `<div class="output-block md-body">${renderMarkdown(turn.output)}</div>`
+            : turn.status === "running"
+              ? ""
+              : `<div class="output-block" style="opacity:0.5">(无文本输出)</div>`
+        }
+
+        ${filesHtml}
+      </div>
+    </div>
+  `;
+}
+
+function renderStream() {
+  const stream = $("stream");
+  const openKeys = new Set(
+    Array.from(stream.querySelectorAll("details[open][data-key]")).map((el) =>
+      el.getAttribute("data-key"),
+    ),
+  );
+  const wasNearBottom =
+    stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
+
+  const activeTurn = composingNew ? null : state.activeTask;
+  const turns = composingNew
+    ? []
+    : Array.isArray(state.sessionTurns) && state.sessionTurns.length
+      ? state.sessionTurns
+      : activeTurn
+        ? [activeTurn]
+        : [];
+  const t = turns[turns.length - 1] || activeTurn;
+
+  if (!t) {
+    stream.innerHTML = `
+      ${uiErrorMsg ? `<div class="err-banner">${escapeHtml(uiErrorMsg)}</div>` : ""}
+      <div class="empty-state">
+        在下方输入指令并选择模型与思考强度，即可通过 <b>dsh acp</b> 启动协同任务；或由主对话中的 Antigravity 直接派发任务。
+      </div>
+    `;
+    return;
+  }
+
+  if (
+    document.activeElement?.id === "reviewDraftInput" &&
+    t.status !== "running" &&
+    reviewDraftTaskId === t.id
+  ) {
+    return;
+  }
+
+  const canMsg = Boolean(hostCaps?.message);
+  const canCtx = Boolean(hostCaps?.updateModelContext);
+  const firstTurn = turns[0] || t;
+  const turnsHtml = turns.map((turn, idx) => renderTurnBlock(turn, idx, turns.length)).join("");
 
   stream.innerHTML = `
     ${uiErrorMsg ? `<div class="err-banner">${escapeHtml(uiErrorMsg)}</div>` : ""}
     <div class="origin-line">
-      <span>↦ 由任务「${escapeHtml(t.title)}」发送</span>
+      <span>↦ 会话「${escapeHtml(firstTurn.title)}」${turns.length > 1 ? `（共 ${turns.length} 轮）` : ""}</span>
     </div>
 
-    <details class="lead-card" data-key="lead-msg">
-      <summary>
-        <span>▤ 来自 Lead / 用户的指令</span>
-        <span style="opacity:0.6">›</span>
-      </summary>
-      <div class="lead-card-body md-body md-compact">${renderMarkdown(t.prompt)}</div>
-    </details>
-
-    <div class="work-section">
-      <div class="work-header">
-        <div class="work-header-left">
-          <span class="dot dot-${escapeHtml(t.status)}"></span>
-          <span>${escapeHtml(workLabel)}</span>
-        </div>
-        <span>${escapeHtml(elapsed)} ›</span>
-      </div>
-
-      ${timelineHtml}
-      ${permHtml}
-      ${t.error ? `<div class="err-banner">${escapeHtml(t.error)}</div>` : ""}
-
-      ${
-        t.output
-          ? `<div class="output-block md-body">${renderMarkdown(t.output)}</div>`
-          : t.status === "running"
-            ? ""
-            : `<div class="output-block" style="opacity:0.5">(无文本输出)</div>`
-      }
-
-      ${filesHtml}
-    </div>
+    ${turnsHtml}
 
     ${
       t.status !== "running" && (canMsg || canCtx)
@@ -965,6 +1019,7 @@ async function submitPrompt() {
     : "";
   const prompt = `${skillPrefix}${rawPrompt}`;
   const reuseSessionId = !composingNew && t?.sessionId ? t.id : undefined;
+  const dispatchCwd = reuseSessionId && t?.cwd ? t.cwd : ($("cwdInput").value.trim() || undefined);
 
   isSubmitting = true;
   renderComposer();
@@ -973,7 +1028,7 @@ async function submitPrompt() {
       name: "app_dispatch_task",
       arguments: {
         prompt,
-        cwd: $("cwdInput").value.trim() || undefined,
+        cwd: dispatchCwd,
         role: $("roleSelect").value,
         model: getModelSelectionInfo().value,
         effort: state.defaults?.effort,

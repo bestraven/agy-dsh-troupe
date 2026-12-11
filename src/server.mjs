@@ -174,6 +174,7 @@ function loadState() {
           t.error = t.error || "Server restarted while task was running";
           t.finishedAt = t.finishedAt || new Date().toISOString();
         }
+        t.sessionGroupId = t.sessionGroupId || t.id;
         t.pendingPermissions = [];
       }
       const rawDefaults = { ...DEFAULT_STATE.defaults, ...(parsed.defaults || {}) };
@@ -483,6 +484,7 @@ function pruneTaskList(maxFinished = MAX_FINISHED_TASKS) {
 function summarizeTask(t) {
   return {
     id: t.id,
+    sessionGroupId: t.sessionGroupId || t.id,
     title: t.title,
     role: t.role,
     cwd: t.cwd,
@@ -509,16 +511,22 @@ function summarizeTask(t) {
   };
 }
 
-function compactTaskForUi(t) {
+function compactTaskForUi(t, { isLatest = true } = {}) {
   if (!t) return null;
+  const maxChars = isLatest ? MAX_UI_OUTPUT_CHARS : 50_000;
   const output =
-    t.output && t.output.length > MAX_UI_OUTPUT_CHARS
-      ? `...[earlier output truncated]\n${t.output.slice(-MAX_UI_OUTPUT_CHARS)}`
+    t.output && t.output.length > maxChars
+      ? `...[earlier output truncated]\n${t.output.slice(-maxChars)}`
       : t.output || "";
   return {
     ...t,
+    sessionGroupId: t.sessionGroupId || t.id,
     output,
-    toolCalls: (t.toolCalls || []).map(stripInternalTcFields),
+    toolCalls: (t.toolCalls || []).map((tc) => {
+      const clean = stripInternalTcFields(tc);
+      if (!isLatest) delete clean.rawOutput;
+      return clean;
+    }),
   };
 }
 
@@ -548,13 +556,21 @@ function compactTaskForTool(t, tailChars = 3000) {
 function getAppStateSnapshot(selectedId) {
   const targetId = selectedId || state.selectedTaskId || state.tasks[0]?.id || null;
   const activeTask = targetId ? state.tasks.find((t) => t.id === targetId) || null : null;
+  const activeGroupId = activeTask ? activeTask.sessionGroupId || activeTask.id : null;
+  const sessionTurns = activeGroupId
+    ? state.tasks
+        .filter((t) => (t.sessionGroupId || t.id) === activeGroupId)
+        .reverse()
+        .map((turn, idx, arr) => compactTaskForUi(turn, { isLatest: idx === arr.length - 1 }))
+    : [];
   return {
     defaults: state.defaults,
     roleDefaults: ROLE_DEFAULTS,
     catalog: state.catalog,
     selectedTaskId: activeTask?.id || null,
     tasks: state.tasks.map(summarizeTask),
-    activeTask: compactTaskForUi(activeTask),
+    activeTask: compactTaskForUi(activeTask, { isLatest: true }),
+    sessionTurns,
   };
 }
 
@@ -597,6 +613,7 @@ async function startDshTask({
   const now = new Date().toISOString();
   const task = {
     id: taskId,
+    sessionGroupId: taskId,
     title: title || prompt.trim().slice(0, 48).replace(/\s+/g, " ") || "DSH Task",
     role,
     cwd: resolvedCwd,
@@ -645,6 +662,8 @@ async function startDshTask({
       } else {
         client = prev.client;
         reused = true;
+        const prevTask = state.tasks.find((x) => x.id === sessionTaskId);
+        task.sessionGroupId = prevTask?.sessionGroupId || sessionTaskId;
       }
     } else {
       task.sessionReuseWarning = `Previous session ${sessionTaskId} not found in memory (server restarted or tab closed); started a fresh dsh acp session.`;
@@ -1371,25 +1390,36 @@ server.registerTool(
   "app_close_task",
   {
     title: "App Close Task",
-    description: "Close and remove a single dsh acp session/task from the tab bar.",
+    description: "Close and remove a dsh acp session or single task from the tab bar.",
     inputSchema: {
       taskId: z.string(),
+      closeSession: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ taskId }) => {
-    const task = state.tasks.find((t) => t.id === taskId);
-    cancelTaskPermissions(taskId);
-    notifyWaiters(taskId, task);
-    const entry = liveSessions.get(taskId);
-    if (entry?.client) {
-      if (task?.status === "running" && entry.client.activeTaskId === taskId) {
-        entry.client.cancel();
+  async ({ taskId, closeSession = false }) => {
+    const targetTask = state.tasks.find((t) => t.id === taskId);
+    const groupId = targetTask ? targetTask.sessionGroupId || targetTask.id : taskId;
+    const idsToClose = closeSession
+      ? state.tasks.filter((t) => (t.sessionGroupId || t.id) === groupId).map((t) => t.id)
+      : [taskId];
+    if (!idsToClose.includes(taskId)) idsToClose.push(taskId);
+    const closeSet = new Set(idsToClose);
+
+    for (const id of closeSet) {
+      const task = state.tasks.find((t) => t.id === id);
+      cancelTaskPermissions(id);
+      notifyWaiters(id, task);
+      const entry = liveSessions.get(id);
+      if (entry?.client) {
+        if (task?.status === "running" && entry.client.activeTaskId === id) {
+          entry.client.cancel();
+        }
+        disposeClientIfUnreferenced(id, entry.client);
       }
-      disposeClientIfUnreferenced(taskId, entry.client);
     }
-    state.tasks = state.tasks.filter((t) => t.id !== taskId);
-    if (state.selectedTaskId === taskId) {
+    state.tasks = state.tasks.filter((t) => !closeSet.has(t.id));
+    if (closeSet.has(state.selectedTaskId)) {
       state.selectedTaskId = state.tasks[0]?.id || null;
     }
     scheduleSave(150);
