@@ -131,6 +131,7 @@ function main() {
     "package-lock.json",
     "README.md",
     "README.zh-CN.md",
+    "CHANGELOG.md",
     "LICENSE",
     "assets",
     "dist",

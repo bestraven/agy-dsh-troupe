@@ -67,11 +67,15 @@ Invoke directly in an Antigravity conversation:
 
 ### Per-Repository Configuration (Optional)
 
-On first run in a repository, `/agy-dsh-troupe` guides you to create `docs/agents/agy-dsh-troupe.json` with your repo's backend/frontend models, reasoning `effort`, and pre-review script commands.
+On first run in a repository, `/agy-dsh-troupe` keeps your repository clean and guides you to store a private external configuration at `~/.gemini/antigravity/troupe/<repo-hash>/config.json` (`0700`/`0600` permissions, SHA-256 baseline verified) for backend/frontend models, reasoning `effort`, per-role `worktreeBootstrapCommands`, `postBeMergeCommands` contract sync, `precheckCommands`, `finalGateCommands`, and `landMode` (`"pr"` or `"local"`).
 
 ### Optional Companion: `project-memory`
 
-If `~/.agents/skills/project-memory/scripts/memory.py` is installed on your machine, the workflow automatically recaps past slice decisions before starting and records new decisions, contract revisions, and review verdicts into `<repo>/.agents/memory/memory.db` on wrap-up. If not installed, this step is skipped automatically.
+If `~/.agents/skills/project-memory/scripts/memory.py` is installed on your machine, the workflow automatically recaps past slice decisions before starting and records new decisions, contract revisions, and review verdicts on wrap-up — using `<repo>/.agents/memory/memory.db` when `.gitignore`d, or `~/.gemini/antigravity/troupe/<repo-hash>/memory.db` otherwise so the target repository stays untracked-clean. If not installed, this step is skipped automatically.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for detailed release and workflow updates.
 
 ## Project Structure
 

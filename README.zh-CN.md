@@ -67,11 +67,15 @@ node scripts/install.mjs --uninstall
 
 ### 项目级配置（可选）
 
-首次在目标仓库运行 `/agy-dsh-troupe` 时，Lead 会引导生成 `docs/agents/agy-dsh-troupe.json`，用于配置该仓库的后端 / 前端默认模型、`effort` 与脚本预审命令。
+首次在目标仓库运行 `/agy-dsh-troupe` 时，Lead 会保持项目仓库零污染，引导将项目私有配置写入仓外目录 `~/.gemini/antigravity/troupe/<repo-hash>/config.json`（`0700`/`0600` 权限与 SHA-256 基线校验），用于配置后端/前端默认模型、`effort`、分角色 `worktreeBootstrapCommands`、`postBeMergeCommands` 契约同步、本端 `precheckCommands`、全量 `finalGateCommands` 与合入模式 `landMode`（`"pr"` / `"local"`）。
 
 ### 可选扩展：`project-memory`
 
-若你本机安装了 `~/.agents/skills/project-memory/scripts/memory.py`，流水线会在开工前自动回顾历史决策，并在收尾时将本轮契约、裁决与踩坑落库到 `<项目>/.agents/memory/memory.db`；未安装时会自动跳过，不影响正常使用。
+若你本机安装了 `~/.agents/skills/project-memory/scripts/memory.py`，流水线会在开工前自动回顾历史决策，并在收尾时记录本轮契约、裁决与踩坑（若 `.agents/memory/memory.db` 已被项目 `.gitignore` 忽略则使用仓内库，否则统一存放在仓外 `~/.gemini/antigravity/troupe/<repo-hash>/memory.db`）；未安装时会自动跳过，不影响正常使用。
+
+## 更新日志
+
+详细版本与流水线变更说明请见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录结构
 

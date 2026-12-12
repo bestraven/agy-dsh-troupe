@@ -13,6 +13,6 @@
   "suggestedPrompts": [
     "用 /agy-dsh-troupe 规划并开发一个全栈垂直切片功能",
     "打开 DSH ACP 侧边栏工作台查看当前任务进度",
-    "初始化当前仓库的 docs/agents/agy-dsh-troupe.json 流水线配置"
+    "为当前仓库初始化 /agy-dsh-troupe 仓外私有流水线配置"
   ]
 }
