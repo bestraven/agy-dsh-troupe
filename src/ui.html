@@ -688,14 +688,14 @@
       justify-content: space-between;
       gap: 8px;
       padding: 0 4px 4px;
-      font-size: 11.5px;
+      font-size: 12px;
       color: var(--color-text-secondary, #9aa0a6);
-      min-height: 38px;
+      min-height: 74px;
     }
     .status-left {
       display: inline-flex;
-      align-items: center;
-      gap: 7px;
+      align-items: flex-end;
+      gap: 8px;
       min-width: 0;
     }
     .status-text {
@@ -703,11 +703,12 @@
       overflow: hidden;
       text-overflow: ellipsis;
       line-height: 1.3;
+      padding-bottom: 6px;
     }
     .status-elapsed {
       flex-shrink: 0;
       font-variant-numeric: tabular-nums;
-      padding-bottom: 4px;
+      padding-bottom: 6px;
     }
     .status-running { color: #e59866; }
     .status-queued { color: #fbbf24; }
@@ -715,14 +716,14 @@
     .status-failed { color: #fca5a5; }
     .status-idle { color: var(--color-text-secondary, #9aa0a6); }
     .mascot-avatar {
-      width: 36px;
-      height: 36px;
+      width: 72px;
+      height: 72px;
       object-fit: contain;
       flex-shrink: 0;
       user-select: none;
       pointer-events: none;
       transform-origin: center bottom;
-      filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.35));
+      filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.4));
     }
     .mascot-running { animation: mascot-work 0.9s ease-in-out infinite; }
     .mascot-queued { animation: mascot-sway 2.2s ease-in-out infinite; }
