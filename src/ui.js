@@ -103,7 +103,7 @@ function getConfigOption(id) {
 }
 
 function renderEffortSelect() {
-  const sel = $("effortSelect");
+  const menu = $("effortMenu");
   const opt = getConfigOption("reasoning_effort");
   const options = opt?.options?.length
     ? opt.options
@@ -118,18 +118,32 @@ function renderEffortSelect() {
     current = options[options.length - 1]?.value ?? "";
   }
 
+  const labelEl = $("effortLabel");
+  if (labelEl) {
+    labelEl.textContent = EFFORT_LABELS[current] || current || "Max";
+  }
+
   const sig = JSON.stringify({ current, options });
-  if (sig === lastEffortSig || document.activeElement === sel) return;
+  if (sig === lastEffortSig || !menu) return;
   lastEffortSig = sig;
 
-  sel.innerHTML = "";
-  for (const o of options) {
-    const el = document.createElement("option");
-    el.value = o.value;
-    el.textContent = EFFORT_LABELS[o.value] || o.name || o.value;
-    if (o.value === current) el.selected = true;
-    sel.appendChild(el);
-  }
+  menu.innerHTML = options
+    .map((o) => {
+      const label = EFFORT_LABELS[o.value] || o.name || o.value;
+      const selected = o.value === current;
+      return `<button type="button" class="model-option ${selected ? "selected" : ""}" data-pick-effort="${escapeHtml(o.value)}"><span class="model-option-name">${escapeHtml(label)}</span><span class="model-option-check">${selected ? "✓" : ""}</span></button>`;
+    })
+    .join("");
+  menu.querySelectorAll("[data-pick-effort]").forEach((el) => {
+    el.onclick = async () => {
+      const val = el.getAttribute("data-pick-effort") || "";
+      menu.classList.remove("open");
+      $("effortSelectBtn")?.setAttribute("aria-expanded", "false");
+      if (val !== (state.defaults?.effort ?? "")) {
+        await updateDefaults({ effort: val });
+      }
+    };
+  });
 }
 
 function formatElapsed(task) {
@@ -885,8 +899,8 @@ function renderComposer() {
 
   const SHIELD_LOCK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>`;
   const SHIELD_AUTO_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>`;
+  const CHEVRON_DOWN = `<svg class="perm-toggle-caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`;
   const autoApprove = Boolean(state.defaults?.autoApprove);
-  $("roleTag").textContent = state.defaults?.role || "be";
   $("roleSelect").value = state.defaults?.role || "be";
   if (document.activeElement !== $("cwdInput")) {
     $("cwdInput").value = state.defaults?.cwd || "";
@@ -895,7 +909,7 @@ function renderComposer() {
   $("permToggleBtn").innerHTML = `
     ${autoApprove ? SHIELD_AUTO_ICON : SHIELD_LOCK_ICON}
     <span>${autoApprove ? "完全权限" : "默认权限"}</span>
-    <span class="perm-toggle-caret" aria-hidden="true">⌄</span>
+    ${CHEVRON_DOWN}
   `;
   $("permToggleBtn").title = autoApprove ? "权限：完全权限（单次自动允许）" : "权限：默认权限（手动确认）";
   $("permCheckAuto").textContent = autoApprove ? "✓" : "";
@@ -915,6 +929,7 @@ function renderComposer() {
         const name = el.getAttribute("data-rm-skill");
         selectedSkills = selectedSkills.filter((x) => x.name !== name);
         renderComposer();
+        syncSkillSelectors();
       };
     });
   } else {
@@ -1180,6 +1195,86 @@ function bindEvents() {
     $("promptInput").focus();
   };
 
+  function isSkillSelected(name) {
+    return selectedSkills.some((x) => x.name === name);
+  }
+
+  function renderSettingsSkillList() {
+    const container = $("settingsSkillList");
+    if (!container) return;
+    if (!availableSkills.length) {
+      container.innerHTML = `<span style="font-size:11.5px;opacity:0.6;padding:2px 4px">暂无可用 Skill</span>`;
+      return;
+    }
+    container.innerHTML = availableSkills
+      .map((s) => {
+        const checked = isSkillSelected(s.name);
+        const srcBadge = s.source === "workspace" ? `<span class="skill-pick-chip-src">ws</span>` : "";
+        return `<button type="button" class="skill-pick-chip ${checked ? "selected" : ""}" data-toggle-skill="${escapeHtml(s.name)}" title="${escapeHtml(s.path || "")}">${checked ? "✓" : "+"} /${escapeHtml(s.name)}${srcBadge}</button>`;
+      })
+      .join("");
+    container.querySelectorAll("[data-toggle-skill]").forEach((el) => {
+      el.onclick = () => {
+        toggleSelectedSkill(el.getAttribute("data-toggle-skill"));
+      };
+    });
+  }
+
+  function renderSkillMenuList(filter = $("skillSearchInput")?.value || "") {
+    const q = filter.trim().toLowerCase();
+    const filtered = q
+      ? availableSkills.filter((s) => s.name.toLowerCase().includes(q))
+      : availableSkills;
+
+    const countEl = $("skillSelectedCount");
+    if (countEl) countEl.textContent = `已选 ${selectedSkills.length} 个`;
+
+    const listEl = $("skillMenuList");
+    if (!listEl) return;
+    if (!filtered.length) {
+      listEl.innerHTML = `<div style="padding:6px 8px;font-size:12px;opacity:0.6">无匹配 Skill</div>`;
+      return;
+    }
+    listEl.innerHTML = filtered
+      .slice(0, 40)
+      .map((s) => {
+        const checked = isSkillSelected(s.name);
+        return `<button type="button" class="skill-option ${checked ? "selected" : ""}" data-pick-skill="${escapeHtml(s.name)}"><span>/${escapeHtml(s.name)}</span><span class="skill-option-right"><span style="opacity:0.55;font-size:11px">${escapeHtml(s.source === "workspace" ? "workspace (untrusted)" : s.source)}</span><span class="skill-option-check">${checked ? "✓" : ""}</span></span></button>`;
+      })
+      .join("");
+
+    listEl.querySelectorAll("[data-pick-skill]").forEach((el) => {
+      el.onclick = () => {
+        toggleSelectedSkill(el.getAttribute("data-pick-skill"));
+        if ($("promptInput").value.startsWith("/")) {
+          $("promptInput").value = "";
+        }
+      };
+    });
+  }
+
+  function syncSkillSelectors() {
+    if ($("settingsPopover")?.classList.contains("open")) {
+      renderSettingsSkillList();
+    }
+    if ($("skillMenu")?.classList.contains("open")) {
+      renderSkillMenuList();
+    }
+  }
+
+  function toggleSelectedSkill(name) {
+    if (!name) return;
+    const found = availableSkills.find((s) => s.name === name);
+    if (!found) return;
+    if (isSkillSelected(name)) {
+      selectedSkills = selectedSkills.filter((x) => x.name !== name);
+    } else {
+      selectedSkills.push(found);
+    }
+    renderComposer();
+    syncSkillSelectors();
+  }
+
   async function loadSkillsList(filter = "") {
     const currentCwd = $("cwdInput").value.trim() || state.defaults?.cwd || "";
     if (!availableSkills.length || availableSkillsCwd !== currentCwd) {
@@ -1194,48 +1289,21 @@ function bindEvents() {
         availableSkills = [];
       }
     }
-    const q = filter.trim().toLowerCase();
-    const filtered = q
-      ? availableSkills.filter((s) => s.name.toLowerCase().includes(q))
-      : availableSkills;
-
-    const listEl = $("skillMenuList");
-    if (!filtered.length) {
-      listEl.innerHTML = `<div style="padding:6px 8px;font-size:12px;opacity:0.6">无匹配 Skill</div>`;
-      return;
-    }
-    listEl.innerHTML = filtered
-      .slice(0, 40)
-      .map(
-        (s) =>
-          `<button type="button" class="skill-option" data-pick-skill="${escapeHtml(s.name)}"><span>/${escapeHtml(s.name)}</span><span style="opacity:0.55;font-size:11px">${escapeHtml(s.source === "workspace" ? "workspace (untrusted)" : s.source)}</span></button>`,
-      )
-      .join("");
-
-    listEl.querySelectorAll("[data-pick-skill]").forEach((el) => {
-      el.onclick = () => {
-        const name = el.getAttribute("data-pick-skill");
-        const found = availableSkills.find((s) => s.name === name);
-        if (found && !selectedSkills.some((x) => x.name === name)) {
-          selectedSkills.push(found);
-          renderComposer();
-        }
-        $("skillMenu").classList.remove("open");
-        if ($("promptInput").value.startsWith("/")) {
-          $("promptInput").value = "";
-        }
-        $("promptInput").focus();
-      };
-    });
+    renderSkillMenuList(filter);
+    renderSettingsSkillList();
   }
 
   function closePopovers(exceptId = "") {
-    for (const id of ["settingsPopover", "skillMenu", "permMenu", "modelMenu"]) {
+    for (const id of ["settingsPopover", "skillMenu", "permMenu", "modelMenu", "effortMenu"]) {
       if (id !== exceptId) $(id)?.classList.remove("open");
     }
     $("modelSelectBtn")?.setAttribute(
       "aria-expanded",
       $("modelMenu")?.classList.contains("open") ? "true" : "false",
+    );
+    $("effortSelectBtn")?.setAttribute(
+      "aria-expanded",
+      $("effortMenu")?.classList.contains("open") ? "true" : "false",
     );
   }
 
@@ -1255,6 +1323,20 @@ function bindEvents() {
     loadSkillsList(e.target.value);
   });
 
+  if ($("clearSkillsBtn")) {
+    $("clearSkillsBtn").onclick = () => {
+      selectedSkills = [];
+      renderComposer();
+      syncSkillSelectors();
+    };
+  }
+  if ($("doneSkillsBtn")) {
+    $("doneSkillsBtn").onclick = () => {
+      $("skillMenu").classList.remove("open");
+      $("promptInput").focus();
+    };
+  }
+
   async function toggleSettings() {
     closePopovers("settingsPopover");
     const pop = $("settingsPopover");
@@ -1262,29 +1344,10 @@ function bindEvents() {
     pop.classList.toggle("open");
     if (willOpen) {
       await loadSkillsList("");
-      const sel = $("skillSelect");
-      sel.innerHTML = `<option value="">+ 选择要挂载的 Skill...</option>`;
-      for (const s of availableSkills) {
-        const opt = document.createElement("option");
-        opt.value = s.name;
-        opt.textContent = `/${s.name} (${s.source === "workspace" ? "workspace - untrusted" : s.source})`;
-        sel.appendChild(opt);
-      }
+      renderSettingsSkillList();
     }
   }
   $("settingsToggleBtn").onclick = toggleSettings;
-  if ($("roleBadgeBtn")) $("roleBadgeBtn").onclick = toggleSettings;
-
-  $("skillSelect").onchange = (e) => {
-    const name = e.target.value;
-    if (!name) return;
-    const found = availableSkills.find((s) => s.name === name);
-    if (found && !selectedSkills.some((x) => x.name === name)) {
-      selectedSkills.push(found);
-      renderComposer();
-    }
-    e.target.value = "";
-  };
 
   $("permToggleBtn").onclick = () => {
     closePopovers("permMenu");
@@ -1321,9 +1384,15 @@ function bindEvents() {
     }
   };
 
-  $("effortSelect").onchange = async (e) => {
-    await updateDefaults({ effort: e.target.value });
-  };
+  if ($("effortSelectBtn")) {
+    $("effortSelectBtn").onclick = () => {
+      const menu = $("effortMenu");
+      const willOpen = !menu.classList.contains("open");
+      closePopovers("effortMenu");
+      menu.classList.toggle("open");
+      $("effortSelectBtn").setAttribute("aria-expanded", willOpen ? "true" : "false");
+    };
+  }
 
   $("modelSelectBtn").onclick = () => {
     const menu = $("modelMenu");
@@ -1349,17 +1418,33 @@ function bindEvents() {
   });
 
   document.addEventListener("click", (e) => {
-    const menu = $("modelMenu");
-    if (!menu?.classList.contains("open")) return;
-    if (menu.contains(e.target) || $("modelSelectBtn")?.contains(e.target)) return;
-    menu.classList.remove("open");
-    $("modelSelectBtn")?.setAttribute("aria-expanded", "false");
+    const target = e.target;
+    if (!target || !document.contains(target)) return;
+    const popPairs = [
+      ["modelMenu", "modelSelectBtn"],
+      ["effortMenu", "effortSelectBtn"],
+      ["skillMenu", "skillBtn"],
+      ["settingsPopover", "settingsToggleBtn"],
+      ["permMenu", "permToggleBtn"],
+    ];
+    for (const [popId, btnId] of popPairs) {
+      const pop = $(popId);
+      if (!pop?.classList.contains("open")) continue;
+      if (pop.contains(target) || $(btnId)?.contains(target)) continue;
+      if (popId === "skillMenu" && target === $("promptInput")) continue;
+      pop.classList.remove("open");
+      if (popId === "modelMenu") {
+        $("modelSelectBtn")?.setAttribute("aria-expanded", "false");
+      }
+      if (popId === "effortMenu") {
+        $("effortSelectBtn")?.setAttribute("aria-expanded", "false");
+      }
+    }
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && $("modelMenu")?.classList.contains("open")) {
-      $("modelMenu").classList.remove("open");
-      $("modelSelectBtn")?.setAttribute("aria-expanded", "false");
+    if (e.key === "Escape") {
+      closePopovers("");
     }
   });
 
