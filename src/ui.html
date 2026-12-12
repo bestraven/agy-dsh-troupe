@@ -333,27 +333,31 @@
       line-height: 1;
     }
     .perm-toggle {
-      width: 26px;
-      height: 26px;
-      border: 1px solid var(--color-border-primary, rgba(255,255,255,0.14));
+      height: 28px;
+      border: none;
       background: transparent;
       color: var(--color-text-secondary, #9aa0a6);
       cursor: pointer;
-      padding: 0;
-      border-radius: 50%;
+      padding: 0 8px;
+      border-radius: 999px;
       display: inline-flex;
       align-items: center;
-      justify-content: center;
+      gap: 5px;
+      font-size: 12px;
       flex-shrink: 0;
+      white-space: nowrap;
     }
     .perm-toggle:hover {
-      background: rgba(255,255,255,0.08);
+      background: rgba(255,255,255,0.07);
       color: var(--color-text-primary, #e3e3e3);
     }
-    .perm-toggle.manual {
-      color: var(--color-text-primary, #e3e3e3);
-      border-color: rgba(255,255,255,0.28);
-      background: rgba(255,255,255,0.08);
+    .perm-toggle.auto {
+      color: #93c5fd;
+    }
+    .perm-toggle-caret {
+      opacity: 0.7;
+      font-size: 10px;
+      line-height: 1;
     }
     .perm-menu {
       margin: 0 12px 6px;
@@ -756,13 +760,17 @@
       .mascot-avatar { animation: none !important; }
     }
     .composer {
-      border: 1px solid var(--color-border-primary, rgba(255,255,255,0.14));
-      background: var(--color-background-secondary, #1e1f20);
-      border-radius: 14px;
-      padding: 8px 10px 6px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      background: var(--color-background-secondary, #252629);
+      border-radius: 18px;
+      padding: 13px 14px 10px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 10px;
+      transition: border-color 0.15s ease;
+    }
+    .composer:focus-within {
+      border-color: rgba(255, 255, 255, 0.16);
     }
     .composer textarea {
       width: 100%;
@@ -772,10 +780,14 @@
       background: transparent;
       color: var(--color-text-primary, #e3e3e3);
       font-family: inherit;
-      font-size: 13px;
-      line-height: 1.4;
-      min-height: 24px;
+      font-size: 13.5px;
+      line-height: 1.45;
+      min-height: 26px;
       max-height: 120px;
+      padding: 0 2px;
+    }
+    .composer textarea::placeholder {
+      color: var(--color-text-tertiary, #7c8087);
     }
     .composer-toolbar {
       display: flex;
@@ -786,49 +798,109 @@
     .toolbar-left {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 4px;
       min-width: 0;
     }
     .toolbar-right {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 4px;
       min-width: 0;
+    }
+    .composer-plus-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      border: none;
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--color-text-secondary, #b5b8be);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 17px;
+      font-weight: 400;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+    .composer-plus-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+      color: var(--color-text-primary, #e3e3e3);
     }
     .ghost-btn {
       border: none;
       background: transparent;
-      color: var(--color-text-secondary, #9aa0a6);
+      color: var(--color-text-secondary, #8e9299);
       cursor: pointer;
-      padding: 3px 6px;
-      border-radius: 6px;
+      padding: 4px 7px;
+      border-radius: 8px;
       font-size: 12px;
       display: inline-flex;
       align-items: center;
       gap: 4px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .ghost-btn:hover {
-      background: rgba(255,255,255,0.06);
+      background: rgba(255,255,255,0.07);
       color: var(--color-text-primary, #e3e3e3);
     }
     .inline-select {
-      border: 1px solid var(--color-border-primary, rgba(255,255,255,0.16));
-      background: rgba(255,255,255,0.06);
-      color: var(--color-text-primary, #e3e3e3);
-      font-size: 11.5px;
+      border: none;
+      background: transparent;
+      color: var(--color-text-secondary, #8e9299);
+      font-size: 12px;
       cursor: pointer;
       outline: none;
-      border-radius: 6px;
-      padding: 3px 6px;
-      max-width: 145px;
+      border-radius: 8px;
+      padding: 4px 6px;
+      max-width: 155px;
       text-overflow: ellipsis;
     }
     .inline-select:hover {
-      background: rgba(255,255,255,0.1);
+      background: rgba(255,255,255,0.07);
+      color: var(--color-text-primary, #e3e3e3);
     }
     .inline-select option, .inline-select optgroup {
       background: var(--color-background-secondary, #1e1f20);
       color: var(--color-text-primary, #e3e3e3);
+    }
+    .model-effort-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      min-width: 0;
+    }
+    .effort-select-clean {
+      appearance: none;
+      -webkit-appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--color-text-secondary, #8e9299);
+      font-size: 12px;
+      cursor: pointer;
+      outline: none;
+      padding: 4px 16px 4px 4px;
+      border-radius: 8px;
+      max-width: 68px;
+    }
+    .effort-select-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .effort-select-wrap:hover {
+      background: rgba(255,255,255,0.07);
+      border-radius: 8px;
+    }
+    .effort-select-wrap:hover .effort-select-clean {
+      color: var(--color-text-primary, #e3e3e3);
+    }
+    .effort-select-wrap .model-picker-caret {
+      position: absolute;
+      right: 5px;
+      pointer-events: none;
     }
     .skill-menu {
       margin: 0 12px 6px;
@@ -865,9 +937,12 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      max-width: 165px;
+      max-width: 155px;
       min-width: 0;
       text-align: left;
+      color: var(--color-text-primary, #d5d7db);
+      font-size: 12px;
+      padding: 4px 6px;
     }
     .model-picker-label {
       overflow: hidden;
@@ -976,45 +1051,70 @@
       color: var(--color-text-primary, #e3e3e3);
     }
     .send-btn {
-      width: 28px;
-      height: 28px;
+      width: 32px;
+      height: 32px;
       border-radius: 50%;
       border: none;
-      background: var(--color-background-inverse, #e3e3e3);
-      color: var(--color-text-inverse, #111111);
+      background: #485b7a;
+      color: #a8bbd8;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      font-size: 13px;
-      font-weight: 700;
+      font-size: 14px;
+      font-weight: 600;
       flex-shrink: 0;
+      transition: background 0.15s ease, color 0.15s ease;
     }
-    .send-btn:disabled { opacity: 0.35; cursor: not-allowed; }
-    .send-btn.stop {
-      background: rgba(255,255,255,0.14);
+    .send-btn:hover:not(:disabled) {
+      background: #566e94;
       color: #ffffff;
+    }
+    .send-btn.ready {
+      background: #5c7cfa;
+      color: #ffffff;
+    }
+    .send-btn.ready:hover:not(:disabled) {
+      background: #4c6ef5;
+    }
+    .send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .send-btn.stop {
+      background: rgba(255,255,255,0.1);
+      color: #e3e3e3;
+      font-size: 11px;
+    }
+    .send-btn.stop:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.25);
+      color: #fca5a5;
     }
     .footer-meta {
       display: flex;
-      justify-content: space-between;
+      justify-content: center;
       align-items: center;
-      padding: 5px 4px 0;
-      font-size: 11px;
-      color: var(--color-text-tertiary, #757575);
+      gap: 18px;
+      padding: 7px 6px 0;
+      font-size: 11.5px;
+      color: var(--color-text-secondary, #8e9299);
+    }
+    .footer-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
     }
     .footer-cwd {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      max-width: 190px;
+      max-width: 240px;
     }
     .footer-context {
       display: inline-flex;
       align-items: center;
       gap: 5px;
       font-variant-numeric: tabular-nums;
-      color: var(--color-text-secondary, #9aa0a6);
+      color: var(--color-text-secondary, #8e9299);
+      flex-shrink: 0;
     }
     .ctx-ring {
       width: 14px;
@@ -1111,27 +1211,36 @@
       <div id="statusStrip" class="status-strip"></div>
       <div class="composer">
         <div id="selectedSkillsBar" class="skills-bar" style="display:none"></div>
-        <textarea id="promptInput" rows="1" placeholder="继续聊一聊... (输入 / 选择 Skill，Enter 发送)"></textarea>
+        <textarea id="promptInput" rows="1" placeholder="发消息或创建任务，/ 挂载 Skill（Enter 发送）"></textarea>
         <div class="composer-toolbar">
           <div class="toolbar-left">
-            <button type="button" id="settingsToggleBtn" class="ghost-btn" title="角色与工作目录">+ <span id="roleTag">be</span></button>
-            <button type="button" id="skillBtn" class="ghost-btn" title="选择并挂载 Skill">/ Skill</button>
+            <button type="button" id="settingsToggleBtn" class="composer-plus-btn" title="角色与工作目录">+</button>
             <button type="button" id="permToggleBtn" class="perm-toggle" title="权限设置"></button>
+            <button type="button" id="roleBadgeBtn" class="ghost-btn" title="切换角色与工作目录"><span id="roleTag">be</span></button>
+            <button type="button" id="skillBtn" class="ghost-btn" title="选择并挂载 Skill">/ Skill</button>
           </div>
           <div class="toolbar-right">
-            <button type="button" id="modelSelectBtn" class="inline-select model-picker-btn" title="选择 DSH 模型" aria-haspopup="listbox" aria-expanded="false">
-              <span id="modelSelectLabel" class="model-picker-label">Default</span>
-              <span class="model-picker-caret" aria-hidden="true">▾</span>
-            </button>
-            <span style="color:var(--color-text-tertiary,#666)">·</span>
-            <select id="effortSelect" class="inline-select" style="max-width:88px" title="选择思考强度"></select>
+            <div class="model-effort-group">
+              <button type="button" id="modelSelectBtn" class="inline-select model-picker-btn" title="选择 DSH 模型" aria-haspopup="listbox" aria-expanded="false">
+                <span id="modelSelectLabel" class="model-picker-label">Default</span>
+              </button>
+              <label class="effort-select-wrap" title="选择思考强度">
+                <select id="effortSelect" class="effort-select-clean"></select>
+                <span class="model-picker-caret" aria-hidden="true">⌄</span>
+              </label>
+            </div>
             <button type="button" id="stopTaskBtn" class="send-btn stop" title="停止当前运行中的任务" style="display:none">■</button>
-            <button type="button" id="sendOrStopBtn" class="send-btn" title="发送">↑</button>
+            <button type="button" id="sendOrStopBtn" class="send-btn" title="发送">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+            </button>
           </div>
         </div>
       </div>
       <div class="footer-meta">
-        <span id="footerCwd" class="footer-cwd"></span>
+        <span class="footer-item">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          <span id="footerCwd" class="footer-cwd"></span>
+        </span>
         <span id="footerContext" class="footer-context"></span>
       </div>
     </div>

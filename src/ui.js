@@ -10,12 +10,12 @@ import { MASCOT_SPRITES } from "./mascot-data.js";
 const app = new App({ name: "DSH ACP 协同", version: "0.1.0" }, {});
 
 const EFFORT_LABELS = {
-  "": "默认",
-  off: "关",
-  low: "低",
-  medium: "中",
-  high: "高",
-  max: "极高",
+  "": "Default",
+  off: "Off",
+  low: "Low",
+  medium: "Med",
+  high: "High",
+  max: "Max",
 };
 
 function formatTokens(n) {
@@ -883,17 +883,21 @@ function renderComposer() {
   textEl.textContent = statusText;
   elapsedEl.textContent = elapsedText;
 
-  const HAND_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>`;
-  const UNLOCK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>`;
+  const SHIELD_LOCK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>`;
+  const SHIELD_AUTO_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>`;
   const autoApprove = Boolean(state.defaults?.autoApprove);
   $("roleTag").textContent = state.defaults?.role || "be";
   $("roleSelect").value = state.defaults?.role || "be";
   if (document.activeElement !== $("cwdInput")) {
     $("cwdInput").value = state.defaults?.cwd || "";
   }
-  $("permToggleBtn").className = `perm-toggle ${autoApprove ? "" : "manual"}`;
-  $("permToggleBtn").innerHTML = autoApprove ? UNLOCK_ICON : HAND_ICON;
-  $("permToggleBtn").title = autoApprove ? "权限：完全访问（单次自动允许）" : "权限：默认权限（手动确认）";
+  $("permToggleBtn").className = `perm-toggle ${autoApprove ? "auto" : "manual"}`;
+  $("permToggleBtn").innerHTML = `
+    ${autoApprove ? SHIELD_AUTO_ICON : SHIELD_LOCK_ICON}
+    <span>${autoApprove ? "完全权限" : "默认权限"}</span>
+    <span class="perm-toggle-caret" aria-hidden="true">⌄</span>
+  `;
+  $("permToggleBtn").title = autoApprove ? "权限：完全权限（单次自动允许）" : "权限：默认权限（手动确认）";
   $("permCheckAuto").textContent = autoApprove ? "✓" : "";
   $("permCheckManual").textContent = autoApprove ? "" : "✓";
 
@@ -928,16 +932,17 @@ function renderComposer() {
   const r = 5.5;
   const c = 2 * Math.PI * r;
   const dash = ((pct / 100) * c).toFixed(2);
+  const ctxPct = pct < 1 && pct > 0 ? pct.toFixed(1) : Math.round(pct);
   const ctxText =
     typeof used === "number" && typeof size === "number"
-      ? `${formatTokens(used)} / ${formatTokens(size)} (${pct < 1 && pct > 0 ? pct.toFixed(1) : Math.round(pct)}%)`
-      : "上下文 —";
+      ? `${ctxPct}% (${formatTokens(used)} / ${formatTokens(size)})`
+      : "—";
   $("footerContext").innerHTML = `
-    <span>${escapeHtml(ctxText)}</span>
     <svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">
       <circle class="ctx-ring-bg" cx="8" cy="8" r="${r}"></circle>
       <circle class="ctx-ring-fg" cx="8" cy="8" r="${r}" stroke-dasharray="${dash} ${c.toFixed(2)}"></circle>
     </svg>
+    <span>${escapeHtml(ctxText)}</span>
   `;
 
   const stopBtn = $("stopTaskBtn");
@@ -947,9 +952,9 @@ function renderComposer() {
   }
 
   const btn = $("sendOrStopBtn");
+  const hasDraft = Boolean($("promptInput")?.value?.trim());
   btn.disabled = isSubmitting;
-  btn.className = "send-btn";
-  btn.textContent = "↑";
+  btn.className = `send-btn${hasDraft ? " ready" : ""}`;
   btn.title = runningTurn
     ? "加入队列（当前轮完成后自动执行）"
     : t?.sessionId
@@ -957,10 +962,10 @@ function renderComposer() {
       : "发送任务";
 
   $("promptInput").placeholder = !composingNew && runningTurn
-    ? "继续输入指令加入队列（当前轮完成后自动执行，Enter 发送）"
+    ? "继续输入指令加入队列，/ 挂载 Skill（Enter 发送）"
     : !composingNew && t?.sessionId
-      ? "继续聊一聊... (复用当前 dsh 会话)"
-      : "下发新任务给 dsh acp... (Enter 发送)";
+      ? "发消息或继续会话，/ 挂载 Skill（Enter 发送）"
+      : "发消息或创建任务，/ 挂载 Skill（Enter 发送）";
 }
 
 function render() {
@@ -1250,7 +1255,7 @@ function bindEvents() {
     loadSkillsList(e.target.value);
   });
 
-  $("settingsToggleBtn").onclick = async () => {
+  async function toggleSettings() {
     closePopovers("settingsPopover");
     const pop = $("settingsPopover");
     const willOpen = !pop.classList.contains("open");
@@ -1266,7 +1271,9 @@ function bindEvents() {
         sel.appendChild(opt);
       }
     }
-  };
+  }
+  $("settingsToggleBtn").onclick = toggleSettings;
+  if ($("roleBadgeBtn")) $("roleBadgeBtn").onclick = toggleSettings;
 
   $("skillSelect").onchange = (e) => {
     const name = e.target.value;
@@ -1424,6 +1431,8 @@ function bindEvents() {
     const el = e.target;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    const sendBtn = $("sendOrStopBtn");
+    if (sendBtn) sendBtn.classList.toggle("ready", Boolean(el.value.trim()));
     if (el.value.startsWith("/")) {
       const q = el.value.slice(1).split(/\s/)[0];
       if (!el.value.includes(" ")) {
