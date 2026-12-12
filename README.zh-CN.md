@@ -20,6 +20,12 @@ Antigravity (Lead / 规划 / 审查统筹)
 - **零轮询省 Token**：`dispatch_dsh_task` 使用 `waitSeconds: 0` 立即返回，在右侧面板观察进度，完成后点击回传唤醒主对话。
 - **物理契约隔离**：前端 worktree 使用 `git sparse-checkout` 物理屏蔽 `backend/`，确保前端严格面向 API 契约开发。
 
+## 侧边栏面板预览
+
+<p align="center">
+  <img src="assets/preview.png" alt="DSH ACP 侧边栏工作台预览" width="460" />
+</p>
+
 ## 前置条件
 
 - **Google Antigravity** 客户端

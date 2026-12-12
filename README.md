@@ -20,6 +20,12 @@ Antigravity (Lead / Planning / Review Orchestration)
 - **Zero-polling token efficiency**: `dispatch_dsh_task` returns immediately (`waitSeconds: 0`). Watch progress in the side pane and click to hand back for review when done — no polling loops burning tokens.
 - **Physical contract isolation**: Frontend worktrees use `git sparse-checkout` to physically hide `backend/`, ensuring frontend work is built strictly against the API contract.
 
+## Side-Pane Preview
+
+<p align="center">
+  <img src="assets/preview.png" alt="DSH ACP Side-Pane Workbench Preview" width="460" />
+</p>
+
 ## Prerequisites
 
 - **Google Antigravity** desktop/IDE client
