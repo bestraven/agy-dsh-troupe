@@ -36,12 +36,21 @@ function buildEnv() {
  * Lightweight ACP (Agent Client Protocol) stdio client for `dsh acp`.
  */
 export class DshAcpClient {
-  constructor({ cwd, onUpdate, onStderr, onExit, onPermissionRequest, autoApprove = false } = {}) {
+  constructor({
+    cwd,
+    onUpdate,
+    onStderr,
+    onExit,
+    onPermissionRequest,
+    shouldAutoApprove,
+    autoApprove = false,
+  } = {}) {
     this.cwd = cwd || process.cwd();
     this.onUpdate = onUpdate || (() => {});
     this.onStderr = onStderr || (() => {});
     this.onExit = onExit || (() => {});
     this.onPermissionRequest = onPermissionRequest || null;
+    this.shouldAutoApprove = typeof shouldAutoApprove === "function" ? shouldAutoApprove : null;
     this.autoApprove = Boolean(autoApprove);
     this.nextId = 1;
     this.pending = new Map();
@@ -177,9 +186,29 @@ export class DshAcpClient {
     if (msg.method === "session/request_permission") {
       const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
       // Only auto-approve allow_once; never escalate to allow_always or arbitrary options[0]
-      const allowOnce = this.autoApprove
+      let allowOnce = this.autoApprove
         ? options.find((o) => o.kind === "allow_once")
         : null;
+      let guardReason = null;
+
+      if (allowOnce && typeof this.shouldAutoApprove === "function") {
+        try {
+          const verdict = this.shouldAutoApprove({
+            toolCall: msg.params?.toolCall,
+            options,
+          });
+          if (verdict === false) {
+            allowOnce = null;
+            guardReason = "blocked by role guardrail";
+          } else if (verdict && typeof verdict === "object" && verdict.allowed === false) {
+            allowOnce = null;
+            guardReason = verdict.reason || "blocked by role guardrail";
+          }
+        } catch (err) {
+          allowOnce = null;
+          guardReason = `guardrail error: ${err?.message || err}`;
+        }
+      }
 
       if (allowOnce) {
         this.onUpdate({
@@ -197,9 +226,23 @@ export class DshAcpClient {
           result: { outcome: { outcome: "selected", optionId: allowOnce.optionId } },
         });
       } else if (this.onPermissionRequest && options.length > 0) {
+        if (guardReason) {
+          this.onUpdate({
+            sessionId: msg.params?.sessionId,
+            update: {
+              sessionUpdate: "permission_request",
+              toolCall: msg.params?.toolCall,
+              options,
+              autoApproved: false,
+              guardBlocked: true,
+              guardReason,
+            },
+          });
+        }
         const optionId = await this.onPermissionRequest({
           toolCall: msg.params?.toolCall,
           options,
+          guardReason,
         });
         if (this.closed) return;
         const validOption =

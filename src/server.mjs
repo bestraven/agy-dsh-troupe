@@ -42,6 +42,7 @@ const MAX_THOUGHT_CHARS = 128 * 1024;
 const MAX_UI_OUTPUT_CHARS = 200 * 1024;
 const MAX_TOOL_CALLS = 300;
 const MAX_TIMELINE_ITEMS = 400;
+const MAX_RAW_INPUT_CHARS = 1024;
 const MAX_RAW_OUTPUT_CHARS = 4096;
 const MAX_FINISHED_TASKS = 30;
 const PROMPT_IDLE_TIMEOUT_MS = (() => {
@@ -155,6 +156,110 @@ function appendBounded(current, chunk, maxChars, prefix = "...[earlier output tr
   return prefix + next.slice(-keep);
 }
 
+function clipRawInput(rawInput) {
+  if (rawInput === undefined || rawInput === null) return undefined;
+  if (typeof rawInput === "string") {
+    return rawInput.length <= MAX_RAW_INPUT_CHARS
+      ? rawInput
+      : rawInput.slice(0, MAX_RAW_INPUT_CHARS) + "...[truncated]";
+  }
+  let str;
+  try {
+    str = JSON.stringify(rawInput);
+  } catch {
+    return "[unserializable rawInput]";
+  }
+  if (!str) return undefined;
+  if (str.length <= MAX_RAW_INPUT_CHARS) return rawInput;
+  if (typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    const summary = { _truncated: true };
+    const auditKeys = ["command", "cmd", "script", "file_path", "path", "target_file", "cwd", "pattern", "query"];
+    let keptAny = false;
+    for (const k of auditKeys) {
+      if (rawInput[k] !== undefined && rawInput[k] !== null) {
+        const v = typeof rawInput[k] === "string" ? rawInput[k] : JSON.stringify(rawInput[k]);
+        if (v !== undefined) {
+          summary[k] = v.length > 512 ? v.slice(0, 512) + "...[truncated]" : rawInput[k];
+          keptAny = true;
+        }
+      }
+    }
+    if (keptAny) return summary;
+  }
+  return str.slice(0, MAX_RAW_INPUT_CHARS) + "...[truncated]";
+}
+
+const GIT_WRITE_RE =
+  /\bgit\b(?:\s+(?:-[A-Za-z]|--[a-z-]+(?:=\S+)?)(?:\s+\S+)?){0,4}\s+(?:add|commit|checkout|switch|merge|rebase|reset|stash|push|pull|fetch|cherry-pick|revert|tag|clean|restore|rm|mv|apply|am|worktree|submodule|update-index|sparse-checkout|branch\s+(?:-[dDmMf]|--delete|--force|--move|--copy)|config\s+(?:(?:--worktree|--local|--global|--system)\s+)*(?!(?:-l|--list|--get|--get-all|--get-regexp)\b))/i;
+
+const PROTECTED_CMD_PATH_RE =
+  /(?:^|[\s"'=:])(?:\.agents(?:\/|\\|$)|\.git\/hooks(?:\/|$)|~\/\.gemini\/antigravity\/troupe(?:\/|$)|\/\.gemini\/antigravity\/troupe(?:\/|$))/i;
+
+function evaluateRoleAutoApproveGuard(role, cwd, toolCall) {
+  if (role !== "be" && role !== "fe") {
+    return { allowed: true };
+  }
+  const tc = toolCall || {};
+  const rawInput = tc.rawInput;
+  const cmdCandidates = [];
+  if (typeof rawInput === "string") {
+    cmdCandidates.push(rawInput);
+  } else if (rawInput && typeof rawInput === "object") {
+    for (const key of ["command", "cmd", "script"]) {
+      if (typeof rawInput[key] === "string" && rawInput[key].trim()) {
+        cmdCandidates.push(rawInput[key]);
+      }
+    }
+  }
+  if (typeof tc.title === "string" && tc.title.trim()) {
+    cmdCandidates.push(tc.title);
+  }
+
+  for (const text of cmdCandidates) {
+    if (GIT_WRITE_RE.test(text)) {
+      return { allowed: false, reason: "禁止 be/fe 自动放行 Git 写操作" };
+    }
+    if (PROTECTED_CMD_PATH_RE.test(text)) {
+      return { allowed: false, reason: "禁止 be/fe 自动放行受保护目录操作" };
+    }
+  }
+
+  const pathCandidates = [];
+  if (Array.isArray(tc.locations)) {
+    for (const loc of tc.locations) {
+      if (typeof loc?.path === "string" && loc.path.trim()) {
+        pathCandidates.push(loc.path.trim());
+      }
+    }
+  }
+  if (rawInput && typeof rawInput === "object") {
+    for (const key of ["file_path", "path", "target_file", "cwd"]) {
+      if (typeof rawInput[key] === "string" && rawInput[key].trim()) {
+        pathCandidates.push(rawInput[key].trim());
+      }
+    }
+  }
+
+  const baseDir = path.resolve(cwd || os.homedir());
+  for (const p of pathCandidates) {
+    const abs = path.isAbsolute(p) ? path.normalize(p) : path.resolve(baseDir, p);
+    if (!isPathInside(abs, baseDir)) {
+      return { allowed: false, reason: `禁止 be/fe 自动放行工作区外路径: ${p}` };
+    }
+    const rel = path.relative(baseDir, abs).split(path.sep).join("/");
+    if (
+      rel === ".agents" ||
+      rel.startsWith(".agents/") ||
+      rel === ".git" ||
+      rel.startsWith(".git/")
+    ) {
+      return { allowed: false, reason: `禁止 be/fe 自动放行受保护路径: ${rel}` };
+    }
+  }
+
+  return { allowed: true };
+}
+
 function clipRawOutput(rawOutput) {
   if (rawOutput === undefined) return undefined;
   const str = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput);
@@ -175,6 +280,9 @@ function loadState() {
           t.finishedAt = t.finishedAt || new Date().toISOString();
         }
         t.sessionGroupId = t.sessionGroupId || t.id;
+        t.totalToolCallCount =
+          typeof t.totalToolCallCount === "number" ? t.totalToolCallCount : t.toolCalls?.length || 0;
+        t.toolCallsTruncated = Boolean(t.toolCallsTruncated);
         t.pendingPermissions = [];
       }
       const rawDefaults = { ...DEFAULT_STATE.defaults, ...(parsed.defaults || {}) };
@@ -507,6 +615,9 @@ function summarizeTask(t) {
     finishedAt: t.finishedAt,
     durationMs: t.durationMs,
     toolCallCount: t.toolCalls?.length || 0,
+    totalToolCallCount:
+      typeof t.totalToolCallCount === "number" ? t.totalToolCallCount : t.toolCalls?.length || 0,
+    toolCallsTruncated: Boolean(t.toolCallsTruncated),
     outputLength: t.output?.length || 0,
     usage: t.usage || null,
     error: t.error || null,
@@ -549,6 +660,8 @@ function compactTaskForTool(t, tailChars = 3000) {
       added: tc.added || 0,
       removed: tc.removed || 0,
       action: tc.action || null,
+      rawInput: tc.rawInput !== undefined ? tc.rawInput : null,
+      ...(tc.guardBlocked ? { guardBlocked: true, guardReason: tc.guardReason || null } : {}),
     })),
     files: t.files || [],
     stderr: (t.stderr || []).slice(-10),
@@ -630,6 +743,8 @@ async function startDshTask({
     thought: "",
     output: "",
     toolCalls: [],
+    totalToolCallCount: 0,
+    toolCallsTruncated: false,
     timeline: [],
     files: [],
     pendingPermissions: [],
@@ -721,6 +836,8 @@ async function startDshTask({
     sessionEntry.startedMs = startedMs;
     task.status = "running";
     client.autoApprove = resolvedAutoApprove;
+    client.shouldAutoApprove = ({ toolCall }) =>
+      evaluateRoleAutoApproveGuard(role, resolvedCwd, toolCall);
     client.busy = true;
     client.activeTaskId = taskId;
     scheduleSave(150);
@@ -752,13 +869,14 @@ async function startDshTask({
       idleTimer.unref?.();
     };
 
-    client.onPermissionRequest = ({ toolCall, options }) => {
+    client.onPermissionRequest = ({ toolCall, options, guardReason }) => {
       resetIdleWatchdog();
       const permId = `perm-${crypto.randomBytes(4).toString("hex")}`;
       const safeOptions = options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind }));
+      const baseTitle = toolCall?.title || "工具权限请求";
       const item = {
         id: permId,
-        title: toolCall?.title || "工具权限请求",
+        title: guardReason ? `[护栏拦截: ${guardReason}] ${baseTitle}` : baseTitle,
         kind: toolCall?.kind || "other",
         options: safeOptions,
       };
@@ -810,6 +928,7 @@ async function startDshTask({
         if (existing) {
           if (u.status) existing.status = u.status;
           if (u.title) existing.title = u.title;
+          if (u.rawInput !== undefined) existing.rawInput = clipRawInput(u.rawInput);
           if (u.rawOutput !== undefined) existing.rawOutput = clipRawOutput(u.rawOutput);
           if (diffInfo.filePath) {
             existing.filePath = diffInfo.filePath;
@@ -827,7 +946,9 @@ async function startDshTask({
             }
           }
         } else {
+          task.totalToolCallCount = (task.totalToolCallCount || 0) + 1;
           if (task.toolCalls.length >= MAX_TOOL_CALLS) {
+            task.toolCallsTruncated = true;
             const dropped = task.toolCalls.shift();
             if (dropped) {
               task.timeline = task.timeline.filter(
@@ -845,6 +966,7 @@ async function startDshTask({
             added: diffInfo.added || 0,
             removed: diffInfo.removed || 0,
             action: diffInfo.action || null,
+            rawInput: u.rawInput !== undefined ? clipRawInput(u.rawInput) : undefined,
             rawOutput: u.rawOutput !== undefined ? clipRawOutput(u.rawOutput) : undefined,
             _diffApplied:
               diffInfo.filePath && (diffInfo.hasDiffContent || u.kind === "edit")
@@ -863,15 +985,29 @@ async function startDshTask({
           }
         }
       } else if (kind === "permission_request") {
+        task.totalToolCallCount = (task.totalToolCallCount || 0) + 1;
         if (task.toolCalls.length >= MAX_TOOL_CALLS) {
-          task.toolCalls.shift();
+          task.toolCallsTruncated = true;
+          const dropped = task.toolCalls.shift();
+          if (dropped) {
+            task.timeline = task.timeline.filter(
+              (item) => !(item.type === "tool" && item.toolCallId === dropped.toolCallId),
+            );
+          }
         }
-        const tcId = `perm-${task.toolCalls.length + 1}`;
+        const tcId = `perm-${task.totalToolCallCount}`;
+        const label = u.guardBlocked
+          ? `护栏拦截自动放行: ${u.guardReason || "高风险操作"}`
+          : u.autoApproved
+            ? "已自动允许"
+            : "已拒绝";
         task.toolCalls.push({
           toolCallId: tcId,
-          title: `权限: ${u.toolCall?.title || "action"} (${u.autoApproved ? "已自动允许" : "已拒绝"})`,
+          title: `权限: ${u.toolCall?.title || "action"} (${label})`,
           kind: "permission",
-          status: u.autoApproved ? "completed" : "cancelled",
+          status: u.autoApproved ? "completed" : u.guardBlocked ? "in_progress" : "cancelled",
+          rawInput: u.toolCall?.rawInput !== undefined ? clipRawInput(u.toolCall.rawInput) : undefined,
+          ...(u.guardBlocked ? { guardBlocked: true, guardReason: u.guardReason || null } : {}),
         });
         task.timeline.push({ type: "tool", toolCallId: tcId });
         if (task.timeline.length > MAX_TIMELINE_ITEMS) {

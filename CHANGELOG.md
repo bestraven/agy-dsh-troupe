@@ -2,7 +2,12 @@
 
 All notable updates to **AGY-DSH Troupe** (`agy-dsh-troupe`) are documented in this file.
 
-## 2026-12-12 — `/agy-dsh-troupe` Skill Workflow Architecture & Security Upgrade
+## 2026-12-12 — Plugin Runtime Alignment & `/agy-dsh-troupe` Skill Architecture Upgrade
+
+### Plugin Runtime Upgrades (`src/server.mjs` & `src/acp-client.mjs`)
+
+- **Tool Call Audit Completeness (`get_dsh_task`)**: Added `totalToolCallCount`, `toolCallsTruncated` (set when `MAX_TOOL_CALLS = 300` drops older entries), and clipped `rawInput` (up to 1024 chars, preserving audit-critical `command`/`cmd`/`script`/`file_path`/`path`/`cwd` keys on oversized payloads) so `rev-fe` can audit exact shell commands and detect truncation deterministically.
+- **Role-Aware `autoApprove` Guardrail (`be` / `fe`)**: Added `shouldAutoApprove` callback in `DshAcpClient` and `evaluateRoleAutoApproveGuard` in `server.mjs`. Even when `autoApprove` is enabled, `be`/`fe` permission requests matching Git write subcommands (`add`/`commit`/`checkout`/`merge`/`rebase`/`reset`/`stash`/`push`/`worktree`/`config` writes, etc.), protected paths (`.agents/`, `.git/`, `~/.gemini/antigravity/troupe`), or paths outside `cwd` are blocked from auto-approval, recorded with `guardBlocked: true` + `guardReason`, and routed to manual user confirmation.
 
 ### Highlights (简体中文)
 
