@@ -670,40 +670,32 @@
       border: 1px solid var(--color-border-primary, rgba(255,255,255,0.12));
       background: var(--color-background-primary, #131314);
       padding: 6px;
-      max-height: 112px;
-      overflow-y: auto;
-      overscroll-behavior: contain;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .skill-multi-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .skill-multi-head input {
+      flex: 1;
+      min-width: 0;
+    }
+    .skill-multi-count {
+      font-size: 11px;
+      color: var(--color-text-secondary, #9aa0a6);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .skill-multi-list {
       display: flex;
-      flex-wrap: wrap;
-      gap: 5px;
-    }
-    .skill-pick-chip {
-      border: 1px solid rgba(255,255,255,0.12);
-      background: rgba(255,255,255,0.04);
-      color: var(--color-text-secondary, #b0b3b8);
-      border-radius: 999px;
-      padding: 3px 9px;
-      font-size: 11.5px;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      max-width: 100%;
-    }
-    .skill-pick-chip:hover {
-      background: rgba(255,255,255,0.1);
-      color: var(--color-text-primary, #e3e3e3);
-    }
-    .skill-pick-chip.selected {
-      background: rgba(96, 165, 250, 0.18);
-      border-color: rgba(96, 165, 250, 0.45);
-      color: #93c5fd;
-    }
-    .skill-pick-chip-src {
-      font-size: 10px;
-      opacity: 0.65;
+      flex-direction: column;
+      gap: 2px;
+      max-height: 132px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
     }
     .cwd-row {
       display: flex;
@@ -1219,6 +1211,11 @@
       <div class="pop-row pop-row-top">
         <label>指定 Skill (可多选)</label>
         <div class="skill-multi-box">
+          <div class="skill-multi-head">
+            <input id="settingsSkillSearch" type="text" placeholder="输入关键词搜索 Skill（如 tdd、phantom）..." />
+            <span id="settingsSkillCount" class="skill-multi-count">已选 0</span>
+            <button type="button" id="settingsSkillClear" class="chip-btn">清空</button>
+          </div>
           <div id="settingsSkillList" class="skill-multi-list"></div>
         </div>
       </div>

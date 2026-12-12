@@ -1199,57 +1199,64 @@ function bindEvents() {
     return selectedSkills.some((x) => x.name === name);
   }
 
-  function renderSettingsSkillList() {
-    const container = $("settingsSkillList");
-    if (!container) return;
-    if (!availableSkills.length) {
-      container.innerHTML = `<span style="font-size:11.5px;opacity:0.6;padding:2px 4px">暂无可用 Skill</span>`;
-      return;
-    }
-    container.innerHTML = availableSkills
-      .map((s) => {
-        const checked = isSkillSelected(s.name);
-        const srcBadge = s.source === "workspace" ? `<span class="skill-pick-chip-src">ws</span>` : "";
-        return `<button type="button" class="skill-pick-chip ${checked ? "selected" : ""}" data-toggle-skill="${escapeHtml(s.name)}" title="${escapeHtml(s.path || "")}">${checked ? "✓" : "+"} /${escapeHtml(s.name)}${srcBadge}</button>`;
-      })
-      .join("");
-    container.querySelectorAll("[data-toggle-skill]").forEach((el) => {
-      el.onclick = () => {
-        toggleSelectedSkill(el.getAttribute("data-toggle-skill"));
-      };
-    });
-  }
-
-  function renderSkillMenuList(filter = $("skillSearchInput")?.value || "") {
-    const q = filter.trim().toLowerCase();
-    const filtered = q
-      ? availableSkills.filter((s) => s.name.toLowerCase().includes(q))
-      : availableSkills;
-
-    const countEl = $("skillSelectedCount");
+  function renderSkillChecklist({ listEl, countEl, filter = "", maxRows = 60, onAfterPick = null }) {
     if (countEl) countEl.textContent = `已选 ${selectedSkills.length} 个`;
-
-    const listEl = $("skillMenuList");
     if (!listEl) return;
-    if (!filtered.length) {
+
+    const q = filter.trim().toLowerCase();
+    const matched = (q
+      ? availableSkills.filter((s) => s.name.toLowerCase().includes(q))
+      : availableSkills
+    ).slice();
+    // Float selected skills to top so multi-select stays clear across searches
+    matched.sort((a, b) => {
+      const sa = isSkillSelected(a.name) ? 0 : 1;
+      const sb = isSkillSelected(b.name) ? 0 : 1;
+      return sa !== sb ? sa - sb : a.name.localeCompare(b.name);
+    });
+
+    if (!matched.length) {
       listEl.innerHTML = `<div style="padding:6px 8px;font-size:12px;opacity:0.6">无匹配 Skill</div>`;
       return;
     }
-    listEl.innerHTML = filtered
-      .slice(0, 40)
+    const prevScroll = listEl.scrollTop;
+    listEl.innerHTML = matched
+      .slice(0, maxRows)
       .map((s) => {
         const checked = isSkillSelected(s.name);
-        return `<button type="button" class="skill-option ${checked ? "selected" : ""}" data-pick-skill="${escapeHtml(s.name)}"><span>/${escapeHtml(s.name)}</span><span class="skill-option-right"><span style="opacity:0.55;font-size:11px">${escapeHtml(s.source === "workspace" ? "workspace (untrusted)" : s.source)}</span><span class="skill-option-check">${checked ? "✓" : ""}</span></span></button>`;
+        const srcLabel = s.source === "workspace" ? "workspace (untrusted)" : s.source;
+        return `<button type="button" class="skill-option ${checked ? "selected" : ""}" data-pick-skill="${escapeHtml(s.name)}" title="${escapeHtml(s.path || "")}"><span>/${escapeHtml(s.name)}</span><span class="skill-option-right"><span style="opacity:0.55;font-size:11px">${escapeHtml(srcLabel)}</span><span class="skill-option-check">${checked ? "✓" : ""}</span></span></button>`;
       })
       .join("");
+    listEl.scrollTop = prevScroll;
 
     listEl.querySelectorAll("[data-pick-skill]").forEach((el) => {
       el.onclick = () => {
         toggleSelectedSkill(el.getAttribute("data-pick-skill"));
+        if (onAfterPick) onAfterPick();
+      };
+    });
+  }
+
+  function renderSettingsSkillList(filter = $("settingsSkillSearch")?.value || "") {
+    renderSkillChecklist({
+      listEl: $("settingsSkillList"),
+      countEl: $("settingsSkillCount"),
+      filter,
+    });
+  }
+
+  function renderSkillMenuList(filter = $("skillSearchInput")?.value || "") {
+    renderSkillChecklist({
+      listEl: $("skillMenuList"),
+      countEl: $("skillSelectedCount"),
+      filter,
+      maxRows: 40,
+      onAfterPick: () => {
         if ($("promptInput").value.startsWith("/")) {
           $("promptInput").value = "";
         }
-      };
+      },
     });
   }
 
@@ -1337,14 +1344,29 @@ function bindEvents() {
     };
   }
 
+  if ($("settingsSkillSearch")) {
+    $("settingsSkillSearch").addEventListener("input", (e) => {
+      renderSettingsSkillList(e.target.value);
+    });
+  }
+  if ($("settingsSkillClear")) {
+    $("settingsSkillClear").onclick = () => {
+      selectedSkills = [];
+      renderComposer();
+      syncSkillSelectors();
+    };
+  }
+
   async function toggleSettings() {
     closePopovers("settingsPopover");
     const pop = $("settingsPopover");
     const willOpen = !pop.classList.contains("open");
     pop.classList.toggle("open");
     if (willOpen) {
+      if ($("settingsSkillSearch")) $("settingsSkillSearch").value = "";
       await loadSkillsList("");
-      renderSettingsSkillList();
+      renderSettingsSkillList("");
+      $("settingsSkillSearch")?.focus();
     }
   }
   $("settingsToggleBtn").onclick = toggleSettings;
