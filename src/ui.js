@@ -5,6 +5,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
+import { MASCOT_SPRITES } from "./mascot-data.js";
 
 const app = new App({ name: "DSH ACP 协同", version: "0.1.0" }, {});
 
@@ -54,6 +55,7 @@ let reviewDraftTaskId = null;
 let reviewDraftText = "";
 let lastModelSig = "";
 let lastEffortSig = "";
+let lastMascotState = "";
 let modelFilterText = "";
 
 function toSafeFileUri(filePath) {
@@ -816,24 +818,70 @@ function renderComposer() {
   const queuedCount = sessionTurns.filter((x) => x.status === "queued").length;
 
   const strip = $("statusStrip");
-  if (runningTurn) {
-    strip.innerHTML = `
-      <span class="status-running">✦ 运行中...${queuedCount > 0 ? `（另有 ${queuedCount} 条排队中）` : ""}</span>
-      <span>${escapeHtml(formatElapsed(runningTurn))}</span>
-    `;
+  const hasPendingPerm = Boolean(runningTurn?.pendingPermissions?.length);
+  let mascotKey = "idle";
+  let statusClass = "status-idle";
+  let statusText = "大肥鱼待命中";
+  let elapsedText = "";
+
+  if (runningTurn && hasPendingPerm) {
+    mascotKey = "queued";
+    statusClass = "status-queued";
+    statusText = "等待权限确认...";
+    elapsedText = formatElapsed(runningTurn);
+  } else if (runningTurn) {
+    mascotKey = "running";
+    statusClass = "status-running";
+    statusText = `运行中...${queuedCount > 0 ? `（另有 ${queuedCount} 条排队中）` : ""}`;
+    elapsedText = formatElapsed(runningTurn);
   } else if (queuedCount > 0) {
-    strip.innerHTML = `
-      <span class="status-running">✦ 排队等待执行（${queuedCount} 条）...</span>
-      <span></span>
-    `;
+    mascotKey = "queued";
+    statusClass = "status-queued";
+    statusText = `排队等待执行（${queuedCount} 条）...`;
+    elapsedText = "";
   } else if (t) {
-    strip.innerHTML = `
-      <span>${escapeHtml(t.id)} · ${escapeHtml(t.status)}</span>
-      <span>${escapeHtml(formatElapsed(t))}</span>
-    `;
-  } else {
-    strip.innerHTML = "";
+    if (t.status === "completed") {
+      mascotKey = "completed";
+      statusClass = "status-completed";
+      statusText = `${t.id} · 已完成`;
+    } else if (t.status === "failed" || t.status === "cancelled") {
+      mascotKey = "failed";
+      statusClass = "status-failed";
+      statusText = `${t.id} · ${t.status === "cancelled" ? "已取消" : "失败"}`;
+    } else {
+      mascotKey = "idle";
+      statusClass = "status-idle";
+      statusText = `${t.id} · ${t.status}`;
+    }
+    elapsedText = formatElapsed(t);
   }
+
+  let leftEl = strip.querySelector(".status-left");
+  let imgEl = strip.querySelector(".mascot-avatar");
+  let textEl = strip.querySelector(".status-text");
+  let elapsedEl = strip.querySelector(".status-elapsed");
+  if (!leftEl || !imgEl || !textEl || !elapsedEl) {
+    strip.innerHTML = `
+      <span class="status-left">
+        <img class="mascot-avatar" alt="大肥鱼" />
+        <span class="status-text"></span>
+      </span>
+      <span class="status-elapsed"></span>
+    `;
+    leftEl = strip.querySelector(".status-left");
+    imgEl = strip.querySelector(".mascot-avatar");
+    textEl = strip.querySelector(".status-text");
+    elapsedEl = strip.querySelector(".status-elapsed");
+    lastMascotState = "";
+  }
+  if (lastMascotState !== mascotKey) {
+    imgEl.src = MASCOT_SPRITES[mascotKey] || MASCOT_SPRITES.idle;
+    imgEl.className = `mascot-avatar mascot-${mascotKey}`;
+    lastMascotState = mascotKey;
+  }
+  leftEl.className = `status-left ${statusClass}`;
+  textEl.textContent = statusText;
+  elapsedEl.textContent = elapsedText;
 
   const HAND_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>`;
   const UNLOCK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>`;
